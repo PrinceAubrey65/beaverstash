@@ -6,15 +6,15 @@ from pathlib import Path
 
 from . import db as meta_db
 from .config import Settings
-from .picker import pick_folders
+from .picker import choose, is_interactive_tty, pick_folders
 from .utils import slugify
 
-DELIVERY_MODES = {
-    "1": "local",
-    "2": "email",
-    "3": "drive",
-    "4": "both",
-}
+DELIVERY_OPTIONS = [
+    ("local", "Local only (zip kept under backups/<project>/, last 3)"),
+    ("email", "Email attachment (Gmail)"),
+    ("drive", "Google Drive upload"),
+    ("both", "Both email + Drive"),
+]
 
 
 def _ask(prompt: str, default: str = "", input_fn=input) -> str:
@@ -23,7 +23,13 @@ def _ask(prompt: str, default: str = "", input_fn=input) -> str:
     return val or default
 
 
-def _ask_yes_no(prompt: str, default: bool = True, input_fn=input) -> bool:
+def _ask_yes_no(prompt: str, default: bool = True, input_fn=input, print_fn=print) -> bool:
+    """Yes/No choice: arrow menu on a TTY, classic y/n prompt otherwise
+    (keeps piped/scripted wizard runs working unchanged)."""
+    if is_interactive_tty(input_fn):
+        return bool(choose(prompt, [(True, "Yes"), (False, "No")],
+                           default_index=0 if default else 1,
+                           input_fn=input_fn, print_fn=print_fn))
     hint = "Y/n" if default else "y/N"
     while True:
         val = input_fn(f"{prompt} ({hint}): ").strip().lower()
@@ -33,7 +39,7 @@ def _ask_yes_no(prompt: str, default: bool = True, input_fn=input) -> bool:
             return True
         if val in {"n", "no"}:
             return False
-        print("Please answer y or n.")
+        print_fn("Please answer y or n.")
 
 
 def pick_database(settings: Settings, current_project: str | None = None,
@@ -50,10 +56,8 @@ def pick_database(settings: Settings, current_project: str | None = None,
     except Exception:
         owners = {}
 
-    print_fn("")
-    print_fn("Available databases (read-only dump; system databases hidden):")
-    print_fn("   0. (none — files-only backup)")
-    for i, name in enumerate(databases, 1):
+    options: list[tuple] = [(None, "(none — files-only backup)")]
+    for name in databases:
         owner = owners.get(name)
         if owner and owner != current_project:
             tag = f"   [USED by project: {owner}]"
@@ -62,44 +66,38 @@ def pick_database(settings: Settings, current_project: str | None = None,
         else:
             tag = ""
         current_tag = "   ← current selection" if name == current_db else ""
-        print_fn(f"{i:>4}. {name}{tag}{current_tag}")
+        options.append((name, f"{name}{tag}{current_tag}"))
     if not databases:
         print_fn("  (no user databases visible to the dump user)")
 
+    default_index = 0
+    if current_db:
+        default_index = next((i for i, (v, _l) in enumerate(options) if v == current_db), 0)
     while True:
-        raw = _ask("Choose a database number", "0", input_fn)
-        if raw.isdigit():
-            n = int(raw)
-            if n == 0:
-                return None
-            if 1 <= n <= len(databases):
-                chosen = databases[n - 1]
-                owner = owners.get(chosen)
-                if owner and owner != current_project:
-                    print_fn(f"⚠ Database '{chosen}' is already chosen for project '{owner}'.")
-                    if not _ask_yes_no("Use it for this project too?", default=False, input_fn=input_fn):
-                        continue
-                return chosen
-        print_fn("Please enter a number from the list.")
+        chosen = choose(
+            "Available databases (read-only dump; system databases hidden):",
+            options, default_index=default_index,
+            input_fn=input_fn, print_fn=print_fn, numbering_start=0,
+        )
+        if chosen is None:
+            return None
+        owner = owners.get(chosen)
+        if owner and owner != current_project:
+            print_fn(f"⚠ Database '{chosen}' is already chosen for project '{owner}'.")
+            if not _ask_yes_no("Use it for this project too?", default=False,
+                               input_fn=input_fn, print_fn=print_fn):
+                default_index = next((i for i, (v, _l) in enumerate(options) if v == chosen), 0)
+                continue
+        return chosen
 
 
 def _ask_delivery(settings: Settings, project_name: str, current: dict | None = None,
                   input_fn=input, print_fn=print) -> dict:
     current = current or {}
-    print_fn("")
-    print_fn("Delivery method:")
-    print_fn("  1. Local only (zip kept under backups/<project>/, last 3)")
-    print_fn("  2. Email attachment (Gmail)")
-    print_fn("  3. Google Drive upload")
-    print_fn("  4. Both email + Drive")
     default_mode = current.get("delivery_mode", "local")
-    default_key = {v: k for k, v in DELIVERY_MODES.items()}[default_mode]
-    while True:
-        raw = _ask("Choose delivery method", default_key, input_fn)
-        if raw in DELIVERY_MODES:
-            mode = DELIVERY_MODES[raw]
-            break
-        print_fn("Please enter 1, 2, 3 or 4.")
+    default_index = next((i for i, (v, _l) in enumerate(DELIVERY_OPTIONS) if v == default_mode), 0)
+    mode = choose("Delivery method:", DELIVERY_OPTIONS, default_index=default_index,
+                  input_fn=input_fn, print_fn=print_fn)
     out: dict = {"delivery_mode": mode}
     if mode in {"email", "both"}:
         out["email_to"] = _ask("Notify / send to (comma-separated emails)",

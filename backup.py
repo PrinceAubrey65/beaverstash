@@ -28,6 +28,7 @@ from pathlib import Path
 from beaverstash import __version__, db as meta_db
 from beaverstash.backup import mysqldump_path, retry_delivery, run_project_backup
 from beaverstash.config import load_settings
+from beaverstash.picker import choose, is_interactive_tty
 from beaverstash.utils import human_size
 
 
@@ -326,6 +327,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  python backup.py run FLIP --dry-run  preview sizes only, nothing is sent\n"
             "  python backup.py retry-delivery FLIP re-send only parts that failed to send\n"
             "\n"
+            "INTERACTIVE MODE\n"
+            "  python backup.py                     arrow-key menu of commands (terminal only)\n"
+            "\n"
             "HELP\n"
             "  python backup.py help                this screen\n"
             "  python backup.py help run            detailed help for one command\n"
@@ -337,7 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=fmt,
     )
     p.add_argument("--version", action="version", version=f"beaverstash {__version__}")
-    sub = p.add_subparsers(dest="command", required=True, metavar="<command>")
+    sub = p.add_subparsers(dest="command", metavar="<command>")
 
     def _sub(name, help_text, description=None, epilog=None):
         sp = sub.add_parser(name, help=help_text, description=description or help_text,
@@ -486,9 +490,78 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def cmd_interactive_menu() -> int:
+    """Bare `python backup.py` on a terminal: arrow-key menu of the common
+    commands. Sub-flows that cancel (q / Ctrl-C) return to this menu."""
+    from types import SimpleNamespace
+
+    while True:
+        try:
+            action = choose("Beaverstash — what would you like to do?", [
+                ("add", "Add a new project (wizard)"),
+                ("list", "List projects"),
+                ("run-all", "Back up all projects now"),
+                ("dry-run", "Preview backup sizes (dry run — sends nothing)"),
+                ("history", "Show recent backups"),
+                ("retry", "Retry a failed delivery…"),
+                ("edit", "Edit a project…"),
+                ("delete", "Delete a project…"),
+                ("doctor", "Run doctor health check"),
+                ("help", "Show full help"),
+                ("exit", "Exit"),
+            ])
+        except SystemExit:
+            print("👋 Bye!")
+            return 0
+        if action == "exit":
+            print("👋 Bye!")
+            return 0
+        try:
+            if action == "add":
+                cmd_add_project(SimpleNamespace())
+            elif action == "list":
+                cmd_list_projects(SimpleNamespace())
+            elif action == "run-all":
+                cmd_run(SimpleNamespace(all=True, project=None, dry_run=False,
+                                        interactive_drive_auth=False))
+            elif action == "dry-run":
+                cmd_run(SimpleNamespace(all=True, project=None, dry_run=True,
+                                        interactive_drive_auth=False))
+            elif action == "history":
+                cmd_list_backups(SimpleNamespace(project=None))
+            elif action == "retry":
+                name = input("Project name to retry delivery for: ").strip()
+                if name:
+                    cmd_retry_delivery(SimpleNamespace(project=name, run_id=None,
+                                                      interactive_drive_auth=False))
+            elif action == "edit":
+                name = input("Project name to edit: ").strip()
+                if name:
+                    cmd_edit_project(SimpleNamespace(name=name))
+            elif action == "delete":
+                name = input("Project name to delete: ").strip()
+                if name:
+                    cmd_delete_project(SimpleNamespace(name=name))
+            elif action == "doctor":
+                cmd_doctor(SimpleNamespace())
+            elif action == "help":
+                cmd_help(SimpleNamespace(topic=None))
+        except SystemExit:
+            print("\nCancelled — back to menu.")
+            continue
+        except KeyboardInterrupt:
+            print("\nCancelled — back to menu.")
+            continue
+
+
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        if is_interactive_tty():
+            return cmd_interactive_menu()
+        parser.print_help()
+        return 2
     try:
         return args.fn(args)
     except SystemExit:

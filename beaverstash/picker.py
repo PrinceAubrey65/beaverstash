@@ -261,12 +261,142 @@ def pick_folders_arrow(root: Path, initial: list[str] | None = None, out=None) -
     return sorted(picker.selected)
 
 
+# ------------------------------------------------------------ generic choice menu
+
+class ArrowMenu:
+    """State machine for a single-choice arrow menu (↑↓ + Enter).
+
+    Options are (value, label) pairs. Cursor wraps around; long lists are
+    windowed in render() so the menu never floods the terminal.
+    """
+
+    def __init__(self, title: str, options: list, default_index: int = 0, window: int = 15):
+        self.title = title
+        self.options = [(o, o) if isinstance(o, str) else (o[0], o[1]) for o in options]
+        if not self.options:
+            raise ValueError("ArrowMenu needs at least one option")
+        self.cursor = max(0, min(default_index, len(self.options) - 1))
+        self.window = max(3, window)
+        self.done = False
+        self.cancelled = False
+        self.result = None
+
+    def handle_key(self, token: str) -> None:
+        n = len(self.options)
+        if token in ("up",):
+            self.cursor = (self.cursor - 1) % n
+        elif token in ("down",):
+            self.cursor = (self.cursor + 1) % n
+        elif token == "enter":
+            self.result = self.options[self.cursor][0]
+            self.done = True
+        elif token in ("quit", "back"):
+            self.cancelled = True
+            self.done = True
+        # left/right/all/clear/unknown: no-op for single-choice menus
+
+    def render(self, width: int = 72) -> str:
+        lines = [self.title, "-" * 60]
+        n = len(self.options)
+        if n > self.window:
+            start = min(max(0, self.cursor - self.window // 2), n - self.window)
+        else:
+            start = 0
+        if start > 0:
+            lines.append("  ↑ more above")
+        for i in range(start, min(n, start + self.window)):
+            value, label = self.options[i]
+            cursor = "❯" if i == self.cursor else " "
+            lines.append(f"{cursor} {label}")
+        if start + self.window < n:
+            lines.append("  ↓ more below")
+        lines.append("-" * 60)
+        lines.append("↑↓ navigate · Enter select · q quit")
+        return "\n".join(lines)
+
+
+def _choose_arrow(title: str, options: list, default_index: int = 0, out=None):
+    import shutil
+    import termios
+    import tty
+
+    out = out or sys.stdout
+    menu = ArrowMenu(title, options, default_index)
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        out.write("\033[?25l")
+        out.flush()
+        while not menu.done:
+            width = shutil.get_terminal_size().columns
+            out.write("\033[H\033[2J" + menu.render(width).replace("\n", "\r\n"))
+            out.flush()
+            menu.handle_key(read_key(fd))
+    except KeyboardInterrupt:
+        menu.cancelled = True
+    finally:
+        out.write("\033[?25h")
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        out.flush()
+    out.write("\n")
+    if menu.cancelled:
+        raise SystemExit(1)
+    return menu.result
+
+
+def _choose_numbered(title: str, options: list, default_index: int = 0,
+                     input_fn=input, print_fn=print, numbering_start: int = 1):
+    normalized = [(o, o) if isinstance(o, str) else (o[0], o[1]) for o in options]
+    print_fn(title)
+    for i, (_value, label) in enumerate(normalized):
+        print_fn(f"{i + numbering_start:>3}. {label}")
+    default_label = normalized[default_index][1] if normalized else ""
+    while True:
+        try:
+            raw = input_fn(f"Choose [{numbering_start + default_index}] (blank = {default_label}): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print_fn("\nCancelled.")
+            raise SystemExit(1)
+        if raw == "":
+            return normalized[default_index][0]
+        if raw.isdigit():
+            idx = int(raw) - numbering_start
+            if 0 <= idx < len(normalized):
+                return normalized[idx][0]
+        print_fn(f"Please enter a number between {numbering_start} and {numbering_start + len(normalized) - 1}.")
+
+
+def is_interactive_tty(input_fn=input) -> bool:
+    """True when arrow-key UI is usable: real stdin/stdout terminals and the
+    real input() (a fake input_fn in tests/scripts means numbered fallback)."""
+    return input_fn is input and sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def choose(title: str, options: list, default_index: int = 0,
+           input_fn=input, print_fn=print, numbering_start: int = 1):
+    """Single-choice prompt used for EVERY choice point in the tool.
+
+    On a TTY: arrow menu (↑↓ navigate, Enter select). Otherwise (pipes,
+    scripts, tests with a fake input_fn): numbered list with the default
+    pre-selected on a blank answer.
+    """
+    if is_interactive_tty(input_fn):
+        try:
+            return _choose_arrow(title, options, default_index)
+        except (OSError, AttributeError):
+            pass  # terminal quirks — fall through to numbered
+    return _choose_numbered(title, options, default_index,
+                            input_fn=input_fn, print_fn=print_fn,
+                            numbering_start=numbering_start)
+
+
 # ------------------------------------------------------------ dispatcher
 
 def pick_folders(root: Path, initial: list[str] | None = None, input_fn=input, print_fn=print) -> list[str]:
     """Arrow-key picker on a real TTY; numbered picker otherwise (pipes,
     scripts, cron, tests with a fake input_fn)."""
-    if input_fn is input and sys.stdin.isatty() and sys.stdout.isatty():
+    if is_interactive_tty(input_fn):
         try:
             return pick_folders_arrow(root, initial)
         except (OSError, AttributeError):

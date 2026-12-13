@@ -18,6 +18,8 @@ from beaverstash.config import Settings
 from beaverstash.mailer import build_backup_body, parse_recipients
 from beaverstash.picker import (
     ArrowKeyPicker,
+    ArrowMenu,
+    choose,
     list_subdirs,
     parse_key_bytes,
     pick_folders,
@@ -149,6 +151,64 @@ class TestPickerHelpers(unittest.TestCase):
                                   print_fn=lambda *a, **k: None)
             self.assertEqual(result, ["media"])
 
+    def test_arrow_menu_navigation_wraps_and_selects(self):
+        menu = ArrowMenu("Delivery method:", [("local", "Local"), ("email", "Email"), ("both", "Both")])
+        menu.handle_key("down")
+        menu.handle_key("down")
+        menu.handle_key("down")  # wraps back to first
+        self.assertEqual(menu.cursor, 0)
+        menu.handle_key("up")    # wraps to last
+        self.assertEqual(menu.cursor, 2)
+        menu.handle_key("enter")
+        self.assertTrue(menu.done)
+        self.assertEqual(menu.result, "both")
+
+    def test_arrow_menu_quit_cancels(self):
+        menu = ArrowMenu("Pick:", [("a", "A")])
+        menu.handle_key("quit")
+        self.assertTrue(menu.cancelled)
+        self.assertTrue(menu.done)
+
+    def test_arrow_menu_long_list_windows_render(self):
+        options = [(f"db{i}", f"db{i}") for i in range(40)]
+        menu = ArrowMenu("Databases:", options, default_index=25)
+        rendered = menu.render()
+        self.assertIn("db25", rendered)          # cursor visible in window
+        self.assertIn("↑ more above", rendered)
+        self.assertIn("↓ more below", rendered)
+        self.assertLessEqual(rendered.count("db"), 20)  # windowed, not all 40
+
+    def test_choose_numbered_fallback_blank_and_number(self):
+        answers = iter(["", "2"])
+        printed = []
+        fake_in = lambda prompt="": next(answers)  # noqa: E731
+        # blank -> default (first option)
+        v1 = choose("Pick:", [("a", "Alpha"), ("b", "Beta")], default_index=0,
+                    input_fn=fake_in, print_fn=printed.append)
+        self.assertEqual(v1, "a")
+        v2 = choose("Pick:", [("a", "Alpha"), ("b", "Beta")], default_index=0,
+                    input_fn=fake_in, print_fn=printed.append)
+        self.assertEqual(v2, "b")
+
+    def test_choose_numbered_zero_based(self):
+        answers = iter(["0"])
+        v = choose("DB:", [(None, "(none)"), ("shopdb", "shopdb")],
+                   input_fn=lambda prompt="": next(answers),
+                   print_fn=lambda *a, **k: None, numbering_start=0)
+        self.assertIsNone(v)
+
+    def test_ask_yes_no_numbered_fallback_preserves_yn(self):
+        from beaverstash.wizard import _ask_yes_no
+
+        answers = iter(["", "n", "y"])
+        fake_in = lambda prompt="": next(answers)  # noqa: E731
+        self.assertTrue(_ask_yes_no("Sure?", default=True, input_fn=fake_in,
+                                    print_fn=lambda *a, **k: None))
+        self.assertFalse(_ask_yes_no("Sure?", default=True, input_fn=fake_in,
+                                     print_fn=lambda *a, **k: None))
+        self.assertTrue(_ask_yes_no("Sure?", default=False, input_fn=fake_in,
+                                    print_fn=lambda *a, **k: None))
+
 
 class TestHelpCommands(unittest.TestCase):
     def _run_main_capture(self, argv):
@@ -189,6 +249,12 @@ class TestHelpCommands(unittest.TestCase):
     def test_help_unknown_topic_errors(self):
         code, _out = self._run_main_capture(["help", "bogus"])
         self.assertEqual(code, 2)
+
+    def test_no_args_non_tty_prints_help_exit2(self):
+        code, out = self._run_main_capture([])
+        self.assertEqual(code, 2)
+        self.assertIn("Beaverstash", out)
+        self.assertIn("INTERACTIVE MODE", out)
 
 
 class TestZipCreation(unittest.TestCase):

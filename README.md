@@ -46,9 +46,12 @@ Use an [app password](https://myaccount.google.com/apppasswords)
 .venv/bin/python backup.py add-project
 ```
 
-Interactive wizard: project name → full path → folder picker (on a terminal:
-↑/↓ navigate, **Enter select**, → open, ← back, `d` done; numbered fallback
-when piped) → database picker (already-claimed
+All choice points (folder picker, database picker, delivery method,
+yes/no confirmations, and bare `python backup.py`) use an arrow-key menu on
+a terminal — ↑/↓ navigate, **Enter select** (folders: → open, ← back) — with
+a numbered/y-n fallback when piped. Help: `python backup.py help [command]`.
+
+Interactive wizard: project name → full path → folder picker → database picker (already-claimed
 databases are marked `[USED by project: …]`) → delivery (local / email /
 Drive / both) → keep-count, split size, optional zip password.
 
