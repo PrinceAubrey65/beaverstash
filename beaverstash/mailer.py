@@ -45,7 +45,7 @@ def parse_recipients(raw: str | None) -> list[str]:
 
 
 def make_message_id(settings: Settings, label: str) -> str:
-    """Unique Message-ID like <beaverstash-flip-9f2ab31c4d5e@gmail.com>."""
+    """Unique Message-ID like <beaverstash-my-project-9f2ab31c4d5e@gmail.com>."""
     domain = ""
     if settings.gmail_address and "@" in settings.gmail_address:
         domain = settings.gmail_address.rsplit("@", 1)[1]

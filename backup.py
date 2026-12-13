@@ -323,9 +323,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  3. python backup.py add-project      interactive setup wizard\n"
             "\n"
             "DAILY USE\n"
-            "  python backup.py run --all           back up every enabled project (cron)\n"
-            "  python backup.py run FLIP --dry-run  preview sizes only, nothing is sent\n"
-            "  python backup.py retry-delivery FLIP re-send only parts that failed to send\n"
+            "  python backup.py run --all                 back up every enabled project (cron)\n"
+            "  python backup.py run my-project --dry-run  preview sizes only, nothing is sent\n"
+            "  python backup.py retry-delivery my-project re-send only parts that failed to send\n"
             "\n"
             "INTERACTIVE MODE\n"
             "  python backup.py                     arrow-key menu of commands (terminal only)\n"
@@ -375,14 +375,14 @@ def build_parser() -> argparse.ArgumentParser:
               description=("Change path, folders, database, delivery method,\n"
                            "recipients, retention, zip password, or enabled state.\n"
                            "Pressing Enter keeps the current value."),
-              epilog="example:\n  python backup.py edit-project FLIP")
+              epilog="example:\n  python backup.py edit-project my-project")
     ep.add_argument("name", help="project name (see list-projects)")
 
     dp = _sub("delete-project",
               "delete a project (zip files on disk are kept)",
               description=("Remove the project from the metadata database.\n"
                            "Backup zips under backups/<project>/ are NOT deleted."),
-              epilog="example:\n  python backup.py delete-project FLIP")
+              epilog="example:\n  python backup.py delete-project my-project")
     dp.add_argument("name", help="project name (see list-projects)")
 
     lb = _sub("list-backups",
@@ -390,7 +390,7 @@ def build_parser() -> argparse.ArgumentParser:
               description=("Show recent runs with status, zip size, and whether\n"
                            "email/Drive delivery completed. Incomplete deliveries\n"
                            "are flagged with the retry-delivery hint."),
-              epilog="examples:\n  python backup.py list-backups\n  python backup.py list-backups FLIP")
+              epilog="examples:\n  python backup.py list-backups\n  python backup.py list-backups my-project")
     lb.add_argument("project", nargs="?", default=None,
                     help="only show runs for this project (default: all projects)")
 
@@ -405,9 +405,9 @@ def build_parser() -> argparse.ArgumentParser:
                             "recorded in backup_runs with its delivery state, so a\n"
                             "failed part can be retried later with retry-delivery."),
                epilog=("examples:\n"
-                       "  python backup.py run --all            # cron mode: every enabled project\n"
-                       "  python backup.py run FLIP             # just this project\n"
-                       "  python backup.py run FLIP --dry-run   # sizes only; no dump, zip or delivery"))
+                       "  python backup.py run --all                  # cron mode: every enabled project\n"
+                       "  python backup.py run my-project             # just this project\n"
+                       "  python backup.py run my-project --dry-run   # sizes only; no dump, zip or delivery"))
     group = run.add_mutually_exclusive_group(required=True)
     group.add_argument("project", nargs="?", help="project name to back up (see list-projects)")
     group.add_argument("--all", action="store_true", help="back up all enabled projects")
@@ -425,8 +425,8 @@ def build_parser() -> argparse.ArgumentParser:
                            "the file is already complete there. The zip must\n"
                            "still exist locally (before rotation removes it)."),
               epilog=("examples:\n"
-                      "  python backup.py retry-delivery FLIP\n"
-                      "  python backup.py retry-delivery FLIP --run-id 42"))
+                      "  python backup.py retry-delivery my-project\n"
+                      "  python backup.py retry-delivery my-project --run-id 42"))
     rd.add_argument("project", help="project name whose latest incomplete delivery should be retried")
     rd.add_argument("--run-id", type=int, default=None,
                     help="retry this specific backup_runs id instead of the latest incomplete run")
