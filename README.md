@@ -67,8 +67,9 @@ Suggested crontab line (nightly 02:00):
 Each run produces one zip — `backups/<project>/<project>_YYYY-MM-DD_HHMMSS.zip`
 — containing the selected folders, `database.sql`, and `manifest.json`.
 Only the last 3 zips are kept locally. Email delivery splits oversized zips
-into numbered parts with reassembly instructions; Drive copies are kept
-indefinitely. Every run (success/failure/partial) is recorded in the
+into numbered parts and sends **one separate email per part** (Gmail's 25 MB
+message limit applies per email), with reassembly instructions in each;
+Drive copies are kept indefinitely. Every run (success/failure/partial) is recorded in the
 `backup_runs` table and reported by email when email delivery is configured.
 
 ## Other commands

@@ -11,8 +11,10 @@ from .utils import human_size, reassembly_instructions
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 587
-# Well under Gmail's 25 MB message limit once base64 expansion is counted.
-GMAIL_SAFE_ATTACHMENT_BYTES = 20 * 1024 * 1024
+# Gmail rejects messages over 25 MB, and mail attachments are base64-encoded
+# (~33% larger on the wire), so cap each attachment well under the limit.
+# Large backups are sent as one email PER PART (never all parts in one message).
+GMAIL_SAFE_ATTACHMENT_BYTES = 18 * 1024 * 1024
 
 
 def parse_recipients(raw: str | None) -> list[str]:

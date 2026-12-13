@@ -301,24 +301,34 @@ def run_project_backup(
                 split_mb = int(project.get("split_size_mb") or settings.default_split_size_mb or 20)
                 threshold = min(split_mb * 1024 * 1024, GMAIL_SAFE_ATTACHMENT_BYTES)
                 if zip_path.stat().st_size > threshold:
+                    # One email PER PART — attaching every part to a single
+                    # message would exceed Gmail's 25 MB limit (552 error).
                     with tempfile.TemporaryDirectory(prefix="beaverstash-mail-", dir=str(project_dir)) as td:
                         parts = split_file(zip_path, threshold, Path(td))
                         result["split_parts"] = [str(p) for p in parts]
-                        result["finished_at"] = datetime.now().isoformat(timespec="seconds")
-                        subject = (f"[{result['status']}] Beaverstash backup: {project['name']} "
-                                   f"({human_size(zip_path.stat().st_size)}, split in {len(parts)} parts)")
-                        # parts must survive until send completes — send inside the with block
-                        mailer_fn(
-                            settings, recipients,
-                            subject,
-                            build_backup_body({**result, "status": result["status"]}, settings),
-                            attachment_paths=parts,
-                        )
-                        result["delivery_notes"].append(f"Email sent with zip split into {len(parts)} parts.")
-                        result["email_sent"] = True
+                        sent_parts = 0
+                        for idx, part in enumerate(parts, 1):
+                            result["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                            subject = (f"[{result['status']}] Beaverstash backup: {project['name']} "
+                                       f"({human_size(zip_path.stat().st_size)}, part {idx}/{len(parts)})")
+                            body = build_backup_body({**result, "status": result["status"]}, settings)
+                            body += (f"\nThis email contains part {idx} of {len(parts)}: {part.name}\n"
+                                     f"Please download all {len(parts)} part emails to reassemble the backup.\n")
+                            # part file must survive until its send completes
+                            try:
+                                mailer_fn(settings, recipients, subject, body, attachment_paths=[part])
+                                sent_parts += 1
+                            except Exception as exc:
+                                result["status"] = "partial"
+                                errors.append(f"Email part {idx}/{len(parts)} ({part.name}) failed: {exc}")
+                        if sent_parts:
+                            result["delivery_notes"].append(
+                                f"Email sent: {sent_parts}/{len(parts)} backup parts "
+                                "(one separate email per part).")
+                        result["email_sent"] = sent_parts == len(parts)
                         attachments = []
                     # parts are temp copies; the real zip stays under backups/<project>/
-                    result["split_parts"] = [p.name for p in result["split_parts"]]
+                    result["split_parts"] = [Path(p).name for p in result["split_parts"]]
                 if attachments:
                     result["finished_at"] = datetime.now().isoformat(timespec="seconds")
                     subject = (f"[{result['status']}] Beaverstash backup: {project['name']} "

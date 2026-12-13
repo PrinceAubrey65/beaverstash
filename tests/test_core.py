@@ -178,6 +178,58 @@ class TestRunOrchestration(unittest.TestCase):
         self.assertTrue(sent["attachments"][0].endswith(".zip"))
         self.assertIn("Google Drive:", sent["body"])
 
+    def _big_split_project(self):
+        # ~2.5 MB of incompressible data with a 1 MB split threshold -> 3 parts
+        (self.project_path / "media" / "big.bin").write_bytes(os.urandom(2_500_000))
+        project = dict(self.project, delivery_mode="email", split_size_mb=1)
+        return project
+
+    def test_split_backup_sends_one_email_per_part(self):
+        calls = []
+
+        def fake_mailer(settings, to_addrs, subject, body, attachment_paths=None):
+            # capture name+size now — split parts live in a temp dir deleted after sending
+            calls.append({
+                "subject": subject, "body": body,
+                "attachments": [(Path(p).name, Path(p).stat().st_size)
+                                for p in (attachment_paths or [])],
+            })
+
+        result = run_project_backup(
+            self.settings, self._big_split_project(), mailer_fn=fake_mailer,
+        )
+        self.assertEqual(result["status"], "success", result.get("error_message"))
+        self.assertGreaterEqual(len(calls), 2)
+        # exactly ONE attachment per email — never all parts in one message
+        for call in calls:
+            self.assertEqual(len(call["attachments"]), 1)
+            att_name, att_size = call["attachments"][0]
+            self.assertLessEqual(att_size, 1024 * 1024)
+            self.assertTrue(att_name.endswith(tuple("1234567890")))
+        for i, call in enumerate(calls, 1):
+            self.assertIn(f"part {i}/{len(calls)}", call["subject"])
+            self.assertIn(f"part {i} of {len(calls)}", call["body"])
+        # reassembly instructions list every part
+        self.assertIn(".002", calls[0]["body"])
+        self.assertTrue(result["email_sent"])
+        self.assertTrue(Path(result["zip_path"]).exists())  # full zip kept locally
+
+    def test_split_backup_continues_after_one_part_fails(self):
+        calls = {"n": 0}
+
+        def flaky_mailer(settings, to_addrs, subject, body, attachment_paths=None):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("552 simulated Gmail size error")
+
+        result = run_project_backup(
+            self.settings, self._big_split_project(), mailer_fn=flaky_mailer,
+        )
+        self.assertEqual(result["status"], "partial")
+        self.assertGreaterEqual(calls["n"], 3)  # kept sending remaining parts
+        self.assertIn("Email part 2/", result["error_message"])
+        self.assertFalse(result["email_sent"])
+
 
 class TestMailerHelpers(unittest.TestCase):
     def test_parse_recipients(self):
