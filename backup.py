@@ -286,69 +286,203 @@ def cmd_test_drive(args) -> int:
     return 0
 
 
+_SUBPARSERS: dict[str, argparse.ArgumentParser] = {}
+COMMAND_NAMES = [
+    "init-db", "add-project", "list-projects", "edit-project", "delete-project",
+    "list-backups", "run", "retry-delivery", "doctor", "test-email", "test-drive",
+]
+
+
+def cmd_help(args) -> int:
+    parser = build_parser()
+    topic = getattr(args, "topic", None)
+    if topic and topic in _SUBPARSERS:
+        print(_SUBPARSERS[topic].format_help(), end="")
+    else:
+        print(parser.format_help(), end="")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="backup.py", description="Beaverstash — project backup tool")
+    _SUBPARSERS.clear()
+    fmt = argparse.RawDescriptionHelpFormatter
+    p = argparse.ArgumentParser(
+        prog="backup.py",
+        description=(
+            "Beaverstash — backup tool for web projects on this server.\n"
+            "For each project it dumps the MySQL database (read-only), zips the\n"
+            "chosen folders (e.g. media/), keeps the last 3 copies locally, and\n"
+            "delivers the zip by email (Gmail, split into threaded parts) and/or\n"
+            "Google Drive. Projects and runs are tracked in a MySQL metadata DB."
+        ),
+        epilog=(
+            "GETTING STARTED (once per server)\n"
+            "  1. python backup.py init-db          create metadata DB + tables\n"
+            "  2. python backup.py doctor           check mysqldump/DB/Gmail/Drive/disk\n"
+            "  3. python backup.py add-project      interactive setup wizard\n"
+            "\n"
+            "DAILY USE\n"
+            "  python backup.py run --all           back up every enabled project (cron)\n"
+            "  python backup.py run FLIP --dry-run  preview sizes only, nothing is sent\n"
+            "  python backup.py retry-delivery FLIP re-send only parts that failed to send\n"
+            "\n"
+            "HELP\n"
+            "  python backup.py help                this screen\n"
+            "  python backup.py help run            detailed help for one command\n"
+            "  python backup.py run --help          same thing, per command\n"
+            "\n"
+            "CRON (nightly 02:00, all projects)\n"
+            "  0 2 * * * cd /path/to/beaverstash && .venv/bin/python backup.py run --all >> logs/cron.log 2>&1"
+        ),
+        formatter_class=fmt,
+    )
     p.add_argument("--version", action="version", version=f"beaverstash {__version__}")
-    sub = p.add_subparsers(dest="command", required=True)
+    sub = p.add_subparsers(dest="command", required=True, metavar="<command>")
 
-    sub.add_parser("init-db", help="create metadata DB + tables")
+    def _sub(name, help_text, description=None, epilog=None):
+        sp = sub.add_parser(name, help=help_text, description=description or help_text,
+                            epilog=epilog, formatter_class=fmt)
+        _SUBPARSERS[name] = sp
+        return sp
 
-    sub.add_parser("add-project", help="interactive setup wizard")
+    _sub("init-db",
+         "create the metadata database + tables (first-time setup)",
+         description=("Create Beaverstash's own tracking database (DB_NAME in .env,\n"
+                      "default 'beaverstash') and its projects / project_folders /\n"
+                      "backup_runs tables. Safe to re-run: existing tables gain any\n"
+                      "new columns automatically."),
+         epilog="example:\n  python backup.py init-db")
 
-    lp = sub.add_parser("list-projects", help="list configured projects")
-    lp.set_defaults(fn=cmd_list_projects)
+    _sub("add-project",
+         "interactive setup wizard for a new project",
+         description=("Walk through: project name → full path → folder picker\n"
+                      "(arrow keys on a terminal: ↑↓ navigate, Enter select,\n"
+                      "→ open, ← back) → database picker (databases already used\n"
+                      "by another project are marked) → delivery method\n"
+                      "(local / email / Drive / both) → retention settings."),
+         epilog="example:\n  python backup.py add-project")
 
-    ep = sub.add_parser("edit-project", help="edit a project interactively")
-    ep.add_argument("name")
+    _sub("list-projects",
+         "list configured projects and their settings",
+         epilog="example:\n  python backup.py list-projects")
 
-    dp = sub.add_parser("delete-project", help="delete a project (keeps zip files on disk)")
-    dp.add_argument("name")
+    ep = _sub("edit-project",
+              "edit a project's settings interactively",
+              description=("Change path, folders, database, delivery method,\n"
+                           "recipients, retention, zip password, or enabled state.\n"
+                           "Pressing Enter keeps the current value."),
+              epilog="example:\n  python backup.py edit-project FLIP")
+    ep.add_argument("name", help="project name (see list-projects)")
 
-    lb = sub.add_parser("list-backups", help="show recent backup runs")
-    lb.add_argument("project", nargs="?", default=None)
+    dp = _sub("delete-project",
+              "delete a project (zip files on disk are kept)",
+              description=("Remove the project from the metadata database.\n"
+                           "Backup zips under backups/<project>/ are NOT deleted."),
+              epilog="example:\n  python backup.py delete-project FLIP")
+    dp.add_argument("name", help="project name (see list-projects)")
 
-    run = sub.add_parser("run", help="run backups (cron-friendly)")
+    lb = _sub("list-backups",
+              "show recent backup runs from the metadata DB",
+              description=("Show recent runs with status, zip size, and whether\n"
+                           "email/Drive delivery completed. Incomplete deliveries\n"
+                           "are flagged with the retry-delivery hint."),
+              epilog="examples:\n  python backup.py list-backups\n  python backup.py list-backups FLIP")
+    lb.add_argument("project", nargs="?", default=None,
+                    help="only show runs for this project (default: all projects)")
+
+    run = _sub("run",
+               "back up one project or all enabled projects (cron-friendly)",
+               description=("For each project: dump its database read-only with\n"
+                            "mysqldump, zip the selected folders + dump + manifest\n"
+                            "into backups/<project>/<project>_<timestamp>.zip,\n"
+                            "rotate local copies (keep last N, default 3), then\n"
+                            "deliver by email (oversized zips are split into\n"
+                            "threaded part emails) and/or Google Drive. The run is\n"
+                            "recorded in backup_runs with its delivery state, so a\n"
+                            "failed part can be retried later with retry-delivery."),
+               epilog=("examples:\n"
+                       "  python backup.py run --all            # cron mode: every enabled project\n"
+                       "  python backup.py run FLIP             # just this project\n"
+                       "  python backup.py run FLIP --dry-run   # sizes only; no dump, zip or delivery"))
     group = run.add_mutually_exclusive_group(required=True)
-    group.add_argument("project", nargs="?", help="project name to back up")
+    group.add_argument("project", nargs="?", help="project name to back up (see list-projects)")
     group.add_argument("--all", action="store_true", help="back up all enabled projects")
-    run.add_argument("--dry-run", action="store_true", help="estimate sizes only; no dump/zip/delivery")
+    run.add_argument("--dry-run", action="store_true",
+                     help="estimate folder sizes only; creates no zip and sends nothing")
     run.add_argument("--interactive-drive-auth", action="store_true",
-                     help="allow the interactive OAuth browser flow during this run (not for cron)")
+                     help="allow the interactive Google OAuth browser flow during this run (never in cron)")
 
-    rd = sub.add_parser("retry-delivery",
-                        help="re-send only failed email parts / finish Drive upload for a past run")
+    rd = _sub("retry-delivery",
+              "re-send only failed email parts / finish a Drive upload",
+              description=("Resume delivery for a past run WITHOUT re-backing up:\n"
+                           "the zip already on disk is reused, only email parts\n"
+                           "that never arrived are re-sent (into the original\n"
+                           "Gmail thread), and the Drive upload is skipped if\n"
+                           "the file is already complete there. The zip must\n"
+                           "still exist locally (before rotation removes it)."),
+              epilog=("examples:\n"
+                      "  python backup.py retry-delivery FLIP\n"
+                      "  python backup.py retry-delivery FLIP --run-id 42"))
     rd.add_argument("project", help="project name whose latest incomplete delivery should be retried")
-    rd.add_argument("--run-id", type=int, default=None, help="retry a specific backup_runs id instead of the latest incomplete")
+    rd.add_argument("--run-id", type=int, default=None,
+                    help="retry this specific backup_runs id instead of the latest incomplete run")
     rd.add_argument("--interactive-drive-auth", action="store_true",
-                    help="allow the interactive OAuth browser flow during this retry (not for cron)")
-    rd.set_defaults(fn=cmd_retry_delivery)
+                    help="allow the interactive Google OAuth browser flow during this retry (never in cron)")
 
-    sub.add_parser("doctor", help="check mysqldump, DB, Gmail, Drive, disk")
+    _sub("doctor",
+         "check mysqldump, DB connection, Gmail, Drive and disk space",
+         description=("Verify this server is ready: mysqldump on PATH, metadata DB\n"
+                      "reachable, dump user can list databases, backups disk\n"
+                      "space, Gmail/Drive configuration, and that every\n"
+                      "project's path exists. Missing Gmail/Drive config is a\n"
+                      "warning (local-only projects are valid); DB/disk/path\n"
+                      "problems fail the check (exit code 1)."),
+         epilog="example:\n  python backup.py doctor")
 
-    te = sub.add_parser("test-email", help="send a test email")
-    te.add_argument("address")
+    te = _sub("test-email",
+              "send a test email (also previews the HTML report style)",
+              epilog="example:\n  python backup.py test-email you@example.com")
+    te.add_argument("address", help="email address to send the test message to")
 
-    td = sub.add_parser("test-drive", help="check Google Drive auth")
+    td = _sub("test-drive",
+              "check Google Drive authorization (or do the first-time OAuth)",
+              description=("Without flags: verify the cached Drive token works.\n"
+                           "With --interactive (first time on a server): opens a\n"
+                           "browser to authorize Beaverstash on your Google\n"
+                           "account and caches token.json for future cron runs."),
+              epilog=("examples:\n"
+                      "  python backup.py test-drive\n"
+                      "  python backup.py test-drive --interactive   # first time only"))
     td.add_argument("--interactive", action="store_true",
                     help="run the browser OAuth flow if not yet authorized")
 
-    for s in sub.choices.values():
-        if not hasattr(s, "fn"):
-            s.set_defaults(fn={
-                "init-db": cmd_init_db,
-                "add-project": cmd_add_project,
-                "doctor": cmd_doctor,
-                "test-email": cmd_test_email,
-                "test-drive": cmd_test_drive,
-                "run": cmd_run,
-                "list-backups": cmd_list_backups,
-                "edit-project": cmd_edit_project,
-                "delete-project": cmd_delete_project,
-                "retry-delivery": cmd_retry_delivery,
-            }[s.prog.split()[-1]] if s.prog.split()[-1] in {
-                "init-db", "add-project", "doctor", "test-email", "test-drive",
-                "run", "list-backups", "edit-project", "delete-project", "retry-delivery",
-            } else cmd_list_projects)
+    hp = _sub("help",
+              "show help (optionally for one command)",
+              description=("Show the main help, or detailed help for one command."),
+              epilog=("examples:\n"
+                      "  python backup.py help\n"
+                      "  python backup.py help run\n"
+                      "  python backup.py help retry-delivery"))
+    hp.add_argument("topic", nargs="?", choices=COMMAND_NAMES,
+                    help="command to show help for (default: main help)")
+
+    command_fns = {
+        "init-db": cmd_init_db,
+        "add-project": cmd_add_project,
+        "list-projects": cmd_list_projects,
+        "edit-project": cmd_edit_project,
+        "delete-project": cmd_delete_project,
+        "list-backups": cmd_list_backups,
+        "run": cmd_run,
+        "retry-delivery": cmd_retry_delivery,
+        "doctor": cmd_doctor,
+        "test-email": cmd_test_email,
+        "test-drive": cmd_test_drive,
+        "help": cmd_help,
+    }
+    for name, sp in sub.choices.items():
+        if name in command_fns:
+            sp.set_defaults(fn=command_fns[name])
     return p
 
 

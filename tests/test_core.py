@@ -16,7 +16,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from beaverstash.backup import create_zip, estimate_project, run_project_backup
 from beaverstash.config import Settings
 from beaverstash.mailer import build_backup_body, parse_recipients
-from beaverstash.picker import list_subdirs, validate_relative
+from beaverstash.picker import (
+    ArrowKeyPicker,
+    list_subdirs,
+    parse_key_bytes,
+    pick_folders,
+    validate_relative,
+)
 from beaverstash.utils import human_size, rotate_backups, slugify, split_file
 
 
@@ -76,6 +82,113 @@ class TestPickerHelpers(unittest.TestCase):
                 validate_relative(Path(td), "../outside")
             ok = validate_relative(Path(td), "media")
             self.assertTrue(str(ok).endswith("media"))
+
+    def test_parse_key_bytes(self):
+        self.assertEqual(parse_key_bytes(b"\x1b[A"), "up")
+        self.assertEqual(parse_key_bytes(b"\x1b[B"), "down")
+        self.assertEqual(parse_key_bytes(b"\x1b[C"), "right")
+        self.assertEqual(parse_key_bytes(b"\x1b[D"), "left")
+        self.assertEqual(parse_key_bytes(b"\x1bOA"), "up")  # application-mode arrows
+        self.assertEqual(parse_key_bytes(b"\r"), "enter")
+        self.assertEqual(parse_key_bytes(b"\n"), "enter")
+        self.assertEqual(parse_key_bytes(b" "), "enter")
+        self.assertEqual(parse_key_bytes(b"d"), "done")
+        self.assertEqual(parse_key_bytes(b"q"), "quit")
+        self.assertIsNone(parse_key_bytes(b"z"))
+
+    def test_arrow_picker_navigation_and_selection(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "media" / "2024").mkdir(parents=True)
+            (root / "media" / "2025").mkdir()
+            (root / "uploads").mkdir()
+            picker = ArrowKeyPicker(root)
+            # entries sorted: media, uploads ; cursor starts on media
+            picker.handle_key("down")
+            self.assertEqual(picker.highlighted().name, "uploads")
+            picker.handle_key("up")
+            picker.handle_key("enter")  # select media
+            self.assertEqual(picker.selected, {"media"})
+            picker.handle_key("enter")  # toggle off again
+            self.assertEqual(picker.selected, set())
+            picker.handle_key("enter")  # select media again
+            picker.handle_key("right")  # drill into media
+            self.assertEqual(picker.current, root / "media")
+            picker.handle_key("down")   # highlight 2025
+            picker.handle_key("enter")  # select media/2025
+            self.assertEqual(picker.selected, {"media", "media/2025"})
+            picker.handle_key("left")   # back to root
+            self.assertEqual(picker.current, root)
+            rendered = picker.render()
+            self.assertIn("[x] media/", rendered)
+            self.assertIn("Enter select", rendered)
+            picker.handle_key("done")
+            self.assertTrue(picker.done)
+            self.assertFalse(picker.cancelled)
+
+    def test_arrow_picker_quit_and_clamping(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "only").mkdir()
+            picker = ArrowKeyPicker(root)
+            picker.handle_key("up")     # clamp at top
+            self.assertEqual(picker.cursor, 0)
+            picker.handle_key("down")   # clamp at bottom
+            self.assertEqual(picker.cursor, 0)
+            picker.handle_key("back")   # already at root: stays
+            self.assertEqual(picker.current, root)
+            picker.handle_key("quit")
+            self.assertTrue(picker.cancelled)
+
+    def test_pick_folders_falls_back_to_numbered_when_not_tty(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "media").mkdir()
+            answers = iter(["x1", "d"])
+            result = pick_folders(root, input_fn=lambda prompt="": next(answers),
+                                  print_fn=lambda *a, **k: None)
+            self.assertEqual(result, ["media"])
+
+
+class TestHelpCommands(unittest.TestCase):
+    def _run_main_capture(self, argv):
+        import contextlib
+        import io
+
+        import backup as cli
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                code = cli.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue()
+
+    def test_help_command_shows_all_commands(self):
+        code, out = self._run_main_capture(["help"])
+        self.assertEqual(code, 0)
+        for name in ("init-db", "add-project", "run", "retry-delivery", "doctor", "help"):
+            self.assertIn(name, out)
+        self.assertIn("GETTING STARTED", out)
+        self.assertIn("python backup.py run --all", out)
+
+    def test_help_topic_shows_command_detail(self):
+        code, out = self._run_main_capture(["help", "run"])
+        self.assertEqual(code, 0)
+        self.assertIn("--dry-run", out)
+        self.assertIn("--all", out)
+        self.assertIn("examples:", out)
+
+    def test_dashdash_help_matches_help_command(self):
+        code, out = self._run_main_capture(["--help"])
+        self.assertEqual(code, 0)
+        self.assertIn("Beaverstash", out)
+        self.assertIn("retry-delivery", out)
+
+    def test_help_unknown_topic_errors(self):
+        code, _out = self._run_main_capture(["help", "bogus"])
+        self.assertEqual(code, 2)
 
 
 class TestZipCreation(unittest.TestCase):

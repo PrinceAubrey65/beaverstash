@@ -46,8 +46,9 @@ Use an [app password](https://myaccount.google.com/apppasswords)
 .venv/bin/python backup.py add-project
 ```
 
-Interactive wizard: project name → full path → folder picker (number to open,
-`x<number>` to select, `b` back, `d` done) → database picker (already-claimed
+Interactive wizard: project name → full path → folder picker (on a terminal:
+↑/↓ navigate, **Enter select**, → open, ← back, `d` done; numbered fallback
+when piped) → database picker (already-claimed
 databases are marked `[USED by project: …]`) → delivery (local / email /
 Drive / both) → keep-count, split size, optional zip password.
 
@@ -119,7 +120,7 @@ backup.py               CLI entry point
 beaverstash/config.py   .env settings
 beaverstash/db.py       MySQL metadata (projects, folders, runs)
 beaverstash/wizard.py   interactive add/edit project flows
-beaverstash/picker.py   terminal folder browser
+beaverstash/picker.py   terminal folder browser (arrow keys + numbered fallback)
 beaverstash/backup.py   dump + zip + rotate + deliver orchestration
 beaverstash/mailer.py   Gmail SMTP + report formatting
 beaverstash/drive.py    Google Drive OAuth2 uploads
