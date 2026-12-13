@@ -210,6 +210,40 @@ class TestPickerHelpers(unittest.TestCase):
                                     print_fn=lambda *a, **k: None))
 
 
+class TestWizardDeliveryQuestions(unittest.TestCase):
+    def test_drive_only_mode_does_not_ask_split_size(self):
+        from beaverstash.wizard import _ask_delivery
+
+        settings = Settings(default_split_size_mb=20)
+        # answers: delivery=3 (Drive), drive folder name. No split-size answer exists.
+        answers = iter(["3", "MyDriveFolder"])
+        out = _ask_delivery(
+            settings, "Demo", current={"split_size_mb": 7},
+            input_fn=lambda prompt="": next(answers),
+            print_fn=lambda *a, **k: None,
+        )
+        self.assertEqual(out["delivery_mode"], "drive")
+        self.assertEqual(out["drive_folder_name"], "MyDriveFolder")
+        self.assertEqual(out["split_size_mb"], 7)  # retained, not asked
+        with self.assertRaises(StopIteration):     # exactly 2 answers consumed
+            next(answers)
+
+    def test_email_mode_asks_split_size(self):
+        from beaverstash.wizard import _ask_delivery
+
+        settings = Settings(default_split_size_mb=20)
+        # answers: delivery=2 (Email), recipients, split size
+        answers = iter(["2", "owner@example.com", "9"])
+        out = _ask_delivery(
+            settings, "Demo", current={},
+            input_fn=lambda prompt="": next(answers),
+            print_fn=lambda *a, **k: None,
+        )
+        self.assertEqual(out["delivery_mode"], "email")
+        self.assertEqual(out["email_to"], "owner@example.com")
+        self.assertEqual(out["split_size_mb"], 9)
+
+
 class TestHelpCommands(unittest.TestCase):
     def _run_main_capture(self, argv):
         import contextlib

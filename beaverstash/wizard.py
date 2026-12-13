@@ -108,9 +108,15 @@ def _ask_delivery(settings: Settings, project_name: str, current: dict | None = 
         out["drive_folder_name"] = _ask(
             "Google Drive folder name (created under the root folder)",
             current.get("drive_folder_name") or project_name, input_fn)
-    split_default = str(current.get("split_size_mb") or settings.default_split_size_mb)
-    out["split_size_mb"] = int(_ask("Max MB per email part (zip is split above this)",
-                                    split_default, input_fn) or split_default)
+    if mode in {"email", "both"}:
+        split_default = str(current.get("split_size_mb") or settings.default_split_size_mb)
+        out["split_size_mb"] = int(_ask("Max MB per email part (zip is split above this)",
+                                        split_default, input_fn) or split_default)
+    else:
+        # Split size only affects email delivery — don't ask about it for
+        # local/Drive-only projects, but retain any existing value so the
+        # setting survives a later switch to an email mode.
+        out["split_size_mb"] = int(current.get("split_size_mb") or settings.default_split_size_mb)
     return out
 
 
