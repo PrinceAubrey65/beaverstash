@@ -1,0 +1,33 @@
+# Virtual environment
+.venv/
+
+# Secrets / local config — never commit
+.env
+credentials.json
+token.json
+google_credentials.json
+
+# Agent instructions (local only, per-project)
+AGENTS.md
+
+# Backups & logs
+backups/
+logs/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Temp dumps / split parts
+*.sql
+*.zip.00*
+staging/

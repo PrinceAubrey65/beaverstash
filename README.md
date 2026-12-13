@@ -1,0 +1,103 @@
+# Beaverstash
+
+Backup tool for web projects on a server: dumps the project's MySQL database
+(read-only), zips the selected folders (e.g. `media/`), keeps the last 3 local
+copies, and delivers the zip by email (Gmail app password, split into parts if
+too large) and/or Google Drive. Projects and every run are tracked in
+Beaverstash's own MySQL database. Runs unattended via cron.
+
+## Setup (per server)
+
+```bash
+git clone <your-repo> beaverstash && cd beaverstash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env && chmod 600 .env   # fill in DB + Gmail values
+.venv/bin/python backup.py init-db      # creates metadata DB + tables
+.venv/bin/python backup.py doctor       # verify mysqldump, DB, disk
+.venv/bin/python backup.py test-email you@example.com
+```
+
+### MySQL users
+
+- **Metadata user** (`DB_USER`): full rights on the `beaverstash` DB only.
+- **Dump user** (`DUMP_DB_USER`, recommended): read-only on each project DB —
+  `GRANT SELECT, SHOW VIEW, TRIGGER, LOCK TABLES ON <project_db>.* TO ...`.
+  Beaverstash never writes to project databases; dumps use
+  `mysqldump --single-transaction`.
+
+### Gmail
+
+Use an [app password](https://myaccount.google.com/apppasswords)
+(2FA required) in `GMAIL_APP_PASSWORD` — your normal password won't work.
+
+### Google Drive (first time only, interactive)
+
+1. Google Cloud Console → create project → enable **Drive API** →
+   OAuth consent (person­al account) → create **Desktop app** OAuth client →
+   download JSON as `credentials.json` in this folder.
+2. Run once in a terminal with a browser:
+   `backup.py test-drive --interactive`
+3. `token.json` is cached; cron uploads then run headlessly.
+
+## Add a project
+
+```bash
+.venv/bin/python backup.py add-project
+```
+
+Interactive wizard: project name → full path → folder picker (number to open,
+`x<number>` to select, `b` back, `d` done) → database picker (already-claimed
+databases are marked `[USED by project: …]`) → delivery (local / email /
+Drive / both) → keep-count, split size, optional zip password.
+
+## Backup (cron)
+
+```bash
+.venv/bin/python backup.py run --all          # or: run <project-name>
+.venv/bin/python backup.py run <name> --dry-run
+```
+
+Suggested crontab line (nightly 02:00):
+
+```
+0 2 * * * cd /path/to/beaverstash && .venv/bin/python backup.py run --all >> logs/cron.log 2>&1
+```
+
+Each run produces one zip — `backups/<project>/<project>_YYYY-MM-DD_HHMMSS.zip`
+— containing the selected folders, `database.sql`, and `manifest.json`.
+Only the last 3 zips are kept locally. Email delivery splits oversized zips
+into numbered parts with reassembly instructions; Drive copies are kept
+indefinitely. Every run (success/failure/partial) is recorded in the
+`backup_runs` table and reported by email when email delivery is configured.
+
+## Other commands
+
+```
+backup.py list-projects
+backup.py edit-project <name>
+backup.py delete-project <name>     # zip files on disk are kept
+backup.py list-backups [project]    # recent runs from the metadata DB
+backup.py doctor                    # mysqldump / DB / Gmail / Drive / disk / paths
+backup.py test-email <address>
+backup.py test-drive [--interactive]
+```
+
+## Tests
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+## Layout
+
+```
+backup.py               CLI entry point
+beaverstash/config.py   .env settings
+beaverstash/db.py       MySQL metadata (projects, folders, runs)
+beaverstash/wizard.py   interactive add/edit project flows
+beaverstash/picker.py   terminal folder browser
+beaverstash/backup.py   dump + zip + rotate + deliver orchestration
+beaverstash/mailer.py   Gmail SMTP + report formatting
+beaverstash/drive.py    Google Drive OAuth2 uploads
+```
