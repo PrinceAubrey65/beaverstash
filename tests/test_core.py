@@ -157,10 +157,11 @@ class TestRunOrchestration(unittest.TestCase):
     def test_full_run_with_fake_delivery(self):
         sent = {}
 
-        def fake_mailer(settings, to_addrs, subject, body, attachment_paths=None):
+        def fake_mailer(settings, to_addrs, subject, body, attachment_paths=None, **kwargs):
             sent["to"] = to_addrs
             sent["subject"] = subject
             sent["body"] = body
+            sent["html"] = kwargs.get("html_body")
             sent["attachments"] = [Path(p).name for p in (attachment_paths or [])]
 
         def fake_drive(zip_path):
@@ -177,6 +178,8 @@ class TestRunOrchestration(unittest.TestCase):
         self.assertEqual(sent["to"], ["owner@example.com"])
         self.assertTrue(sent["attachments"][0].endswith(".zip"))
         self.assertIn("Google Drive:", sent["body"])
+        self.assertIsNotNone(sent["html"])
+        self.assertIn("Google Drive", sent["html"])
 
     def _big_split_project(self):
         # ~2.5 MB of incompressible data with a 1 MB split threshold -> 3 parts
@@ -187,10 +190,13 @@ class TestRunOrchestration(unittest.TestCase):
     def test_split_backup_sends_one_email_per_part(self):
         calls = []
 
-        def fake_mailer(settings, to_addrs, subject, body, attachment_paths=None):
+        def fake_mailer(settings, to_addrs, subject, body, attachment_paths=None, **kwargs):
             # capture name+size now — split parts live in a temp dir deleted after sending
             calls.append({
                 "subject": subject, "body": body,
+                "message_id": kwargs.get("message_id"),
+                "in_reply_to": kwargs.get("in_reply_to"),
+                "references": kwargs.get("references") or [],
                 "attachments": [(Path(p).name, Path(p).stat().st_size)
                                 for p in (attachment_paths or [])],
             })
@@ -207,8 +213,21 @@ class TestRunOrchestration(unittest.TestCase):
             self.assertLessEqual(att_size, 1024 * 1024)
             self.assertTrue(att_name.endswith(tuple("1234567890")))
         for i, call in enumerate(calls, 1):
-            self.assertIn(f"part {i}/{len(calls)}", call["subject"])
             self.assertIn(f"part {i} of {len(calls)}", call["body"])
+        # threading: one conversation — part 1 is the root, later parts reply to it
+        root_id = calls[0]["message_id"]
+        self.assertTrue(root_id.startswith("<beaverstash-"))
+        self.assertIsNone(calls[0]["in_reply_to"])
+        self.assertFalse(calls[0]["subject"].startswith("Re:"))
+        self.assertIn(f"{len(calls)} parts", calls[0]["subject"])
+        for call in calls[1:]:
+            self.assertTrue(call["subject"].startswith("Re: "))
+            self.assertEqual(call["subject"], "Re: " + calls[0]["subject"])
+            self.assertEqual(call["references"][0], root_id)
+            self.assertIsNotNone(call["in_reply_to"])
+        self.assertEqual(calls[1]["in_reply_to"], root_id)
+        self.assertEqual(calls[2]["in_reply_to"], calls[1]["message_id"])
+        self.assertIn(calls[1]["message_id"], calls[2]["references"])
         # reassembly instructions list every part
         self.assertIn(".002", calls[0]["body"])
         self.assertTrue(result["email_sent"])
@@ -217,18 +236,72 @@ class TestRunOrchestration(unittest.TestCase):
     def test_split_backup_continues_after_one_part_fails(self):
         calls = {"n": 0}
 
-        def flaky_mailer(settings, to_addrs, subject, body, attachment_paths=None):
+        def flaky_mailer(settings, to_addrs, subject, body, attachment_paths=None, **kwargs):
             calls["n"] += 1
-            if calls["n"] == 2:
+            # part 2 fails on EVERY attempt (first pass + in-run retry round)
+            if attachment_paths and Path(attachment_paths[0]).name.endswith(".002"):
                 raise RuntimeError("552 simulated Gmail size error")
 
         result = run_project_backup(
             self.settings, self._big_split_project(), mailer_fn=flaky_mailer,
         )
         self.assertEqual(result["status"], "partial")
-        self.assertGreaterEqual(calls["n"], 3)  # kept sending remaining parts
+        # 3 parts first pass + 1 retry of part 2 only = 4 calls; parts 1 & 3 sent once
+        self.assertEqual(calls["n"], 4)
         self.assertIn("Email part 2/", result["error_message"])
         self.assertFalse(result["email_sent"])
+        self.assertEqual(result["email_parts_sent"], [1, 3])
+        self.assertEqual(result["email_parts_failed"], [2])
+        self.assertEqual(result["delivery_state"]["email"]["sent"], [1, 3])
+
+    def test_retry_delivery_sends_only_failed_part_and_skips_drive(self):
+        from beaverstash.backup import retry_delivery
+
+        zip_path = self.root / "backups" / "demo" / "demo_2026-01-01_020000.zip"
+        zip_path.parent.mkdir(parents=True, exist_ok=True)
+        zip_path.write_bytes(os.urandom(2_500_000))
+        part_names = [f"demo_2026-01-01_020000.zip.00{i}" for i in (1, 2, 3)]
+        run = {
+            "id": 42, "started_at": "2026-01-01T02:00:00",
+            "zip_path": str(zip_path), "db_dump_size_bytes": 123,
+            "drive_file_id": "drive-1", "drive_file_url": "https://drive.example/x",
+            "email_sent": 0,
+            "delivery_state": {
+                "email": {
+                    "mode": "split", "chunk_bytes": 1024 * 1024,
+                    "sent": [1, 3], "failed": [2], "attempts": 2,
+                    "thread_id": "<root@x>", "part_names": part_names,
+                    "part_message_ids": {"1": "<root@x>", "3": "<p3@x>"},
+                },
+                "drive": {"complete": True, "attempted": True, "attempts": 1,
+                          "file_id": "drive-1", "url": "https://drive.example/x"},
+            },
+        }
+        project = dict(self.project, delivery_mode="both", split_size_mb=20)
+        calls = []
+
+        def good_mailer(settings, to_addrs, subject, body, attachment_paths=None, **kwargs):
+            calls.append({"subject": subject,
+                          "attachments": [Path(p).name for p in (attachment_paths or [])], **kwargs})
+
+        drive_calls = {"n": 0}
+
+        def drive_fn(p):
+            drive_calls["n"] += 1
+            raise AssertionError("Drive must be skipped — already complete")
+
+        result = retry_delivery(self.settings, project, run,
+                                mailer_fn=good_mailer, drive_fn=drive_fn)
+        self.assertEqual(result["status"], "success", result.get("error_message"))
+        self.assertEqual(drive_calls["n"], 0)
+        self.assertEqual(len(calls), 1)  # ONLY the failed part was re-sent
+        self.assertTrue(calls[0]["attachments"][0].endswith(".002"))
+        # threaded into the ORIGINAL conversation
+        self.assertEqual(calls[0]["references"][0], "<root@x>")
+        self.assertEqual(calls[0]["in_reply_to"], "<root@x>")
+        self.assertTrue(calls[0]["subject"].startswith("Re: "))
+        self.assertEqual(result["email_parts_sent"], [1, 2, 3])
+        self.assertEqual(result["delivery_state"]["email"]["failed"], [])
 
 
 class TestMailerHelpers(unittest.TestCase):
@@ -250,6 +323,152 @@ class TestMailerHelpers(unittest.TestCase):
         }, settings)
         self.assertIn("cat demo_2026-01-01_020000.zip.001", body)
         self.assertIn("https://drive.example/x", body)
+
+    def test_html_report_escapes_and_structures(self):
+        from beaverstash.mailer import build_backup_html
+
+        settings = Settings(server_label="srv1")
+        doc = build_backup_html({
+            "project_name": "<script>alert(1)</script>", "status": "partial",
+            "started_at": "2026-01-01T02:00:00", "finished_at": "2026-01-01T02:01:30",
+            "project_path": "/var/www/html/demo", "folders": ["media"],
+            "database_name": "demo_db", "db_dump_size_bytes": 2048,
+            "zip_path": "/backups/demo/demo_2026-01-01_020000.zip",
+            "zip_size_bytes": 30_000_000,
+            "split_parts": ["demo_2026-01-01_020000.zip.001", "demo_2026-01-01_020000.zip.002"],
+            "drive_file_url": "https://drive.example/x",
+            "email_parts_total": 2, "email_parts_sent": [1], "email_parts_failed": [2],
+            "_part_index": 2, "_part_total": 2,
+            "warnings": ["careful <b>now</b>"],
+        }, settings)
+        self.assertNotIn("<script>alert(1)</script>", doc)
+        self.assertIn("&lt;script&gt;", doc)
+        self.assertIn("Part 2 of 2", doc)
+        self.assertIn("1m 30s", doc)  # duration
+        self.assertIn('href="https://drive.example/x"', doc)
+        self.assertIn("cat demo_2026-01-01_020000.zip.001", doc)
+        self.assertIn("&lt;b&gt;now&lt;/b&gt;", doc)
+
+    def test_send_email_threading_headers_and_mime(self):
+        import beaverstash.mailer as mailer_mod
+
+        captured = {}
+
+        class FakeSMTP:
+            def __init__(self, *a, **kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def starttls(self):
+                pass
+
+            def login(self, u, p):
+                captured["login"] = (u, p)
+
+            def send_message(self, msg):
+                captured["msg"] = msg
+
+        settings = Settings(gmail_address="me@gmail.com", gmail_app_password="apppw")
+        original = mailer_mod.smtplib.SMTP
+        mailer_mod.smtplib.SMTP = FakeSMTP
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                att = Path(td) / "part.002"
+                att.write_bytes(b"hello")
+                mailer_mod.send_email(
+                    settings, ["owner@example.com"], "Re: [success] Beaverstash backup: Demo (x, 2 parts)",
+                    "plain body", attachment_paths=[att], html_body="<p>html body</p>",
+                    message_id="<p2@x>", in_reply_to="<p1@x>", references=["<p1@x>"],
+                )
+        finally:
+            mailer_mod.smtplib.SMTP = original
+        msg = captured["msg"]
+        self.assertEqual(msg["Message-ID"], "<p2@x>")
+        self.assertEqual(msg["In-Reply-To"], "<p1@x>")
+        self.assertEqual(msg["References"], "<p1@x>")
+        types = {part.get_content_type() for part in msg.walk()}
+        self.assertIn("text/plain", types)
+        self.assertIn("text/html", types)
+        self.assertIn("application/octet-stream", types)
+
+
+class TestDriveHelpers(unittest.TestCase):
+    def test_chunked_upload_retries_transient_errors(self):
+        from beaverstash.drive import _drive_chunked_upload
+
+        class FakeRequest:
+            def __init__(self):
+                self.calls = 0
+
+            def next_chunk(self):
+                self.calls += 1
+                if self.calls < 3:
+                    raise RuntimeError("503 Service Unavailable")
+                return None, {"id": "done"}
+
+        req = FakeRequest()
+        response = _drive_chunked_upload(req, Path("x.zip"), max_retries=5, backoff=0.01)
+        self.assertEqual(response, {"id": "done"})
+        self.assertEqual(req.calls, 3)  # same session, resumed after hiccups
+
+    def test_upload_backup_skips_existing_same_size(self):
+        from beaverstash.drive import upload_backup
+
+        class Req:
+            def __init__(self, data):
+                self.data = data
+
+            def execute(self):
+                return self.data
+
+        class FakeFiles:
+            def __init__(self, test):
+                self.test = test
+                self.create_calls = []
+
+            def list(self, q=None, **kw):
+                self.test.last_q = q or ""
+                if "vnd.google-apps.folder" in self.test.last_q:
+                    if "Beaverstash Backups" in self.test.last_q:
+                        return Req({"files": [{"id": "root1"}]})
+                    return Req({"files": [{"id": "projfold"}]})
+                # find_existing_file query
+                return Req({"files": [{"id": "existing1", "size": "12345",
+                                        "webViewLink": "https://drive.example/existing"}]})
+
+            def create(self, body=None, **kw):
+                self.create_calls.append(body)
+                if body and body.get("mimeType") == "application/vnd.google-apps.folder":
+                    return Req({"id": "created-folder"})
+                return Req({"id": "created-file", "webViewLink": "https://drive.example/new"})
+
+            def get(self, fileId=None, **kw):
+                return Req({"webViewLink": "https://drive.example/existing"})
+
+        class FakeService:
+            def __init__(self, test):
+                self._files = FakeFiles(test)
+
+            def files(self):
+                return self._files
+
+        settings = Settings()
+        service = FakeService(self)
+        with tempfile.TemporaryDirectory() as td:
+            zip_path = Path(td) / "demo_2026-01-01_020000.zip"
+            zip_path.write_bytes(b"x" * 12345)
+            result = upload_backup(settings, zip_path, "Demo", service=service)
+        self.assertTrue(result["skipped_existing"])
+        self.assertEqual(result["id"], "existing1")
+        # only folder ensures may create; no new FILE upload happened
+        file_creates = [b for b in service._files.create_calls
+                        if not (b or {}).get("mimeType")]
+        self.assertEqual(file_creates, [])
 
 
 if __name__ == "__main__":

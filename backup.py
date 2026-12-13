@@ -8,6 +8,7 @@
     backup.py delete-project <name>
     backup.py list-backups [project]
     backup.py run [project|--all] [--dry-run] [--interactive-drive-auth]
+    backup.py retry-delivery <project> [--run-id N]   # re-send only failed parts / finish Drive upload
     backup.py doctor
     backup.py test-email <address>
     backup.py test-drive [--interactive]
@@ -25,7 +26,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from beaverstash import __version__, db as meta_db
-from beaverstash.backup import mysqldump_path, run_project_backup
+from beaverstash.backup import mysqldump_path, retry_delivery, run_project_backup
 from beaverstash.config import load_settings
 from beaverstash.utils import human_size
 
@@ -115,6 +116,14 @@ def cmd_list_backups(args) -> int:
               f"drive={r['drive_file_url'] or '-'}")
         if r.get("error_message"):
             print(f"    error: {r['error_message']}")
+        state = r.get("delivery_state") or {}
+        email_state = state.get("email") or {}
+        if email_state.get("failed"):
+            print(f"    delivery incomplete: email parts failed {email_state['failed']} "
+                  f"(retry with: backup.py retry-delivery {r['project_name']})")
+        elif (state.get("drive") or {}).get("attempted") and not (state.get("drive") or {}).get("complete"):
+            print(f"    delivery incomplete: Drive upload pending "
+                  f"(retry with: backup.py retry-delivery {r['project_name']})")
     return 0
 
 
@@ -164,6 +173,41 @@ def cmd_run(args) -> int:
             if result["status"] not in {"success", "dry-run"}:
                 exit_code = 1 if result["status"] == "failed" else max(exit_code, 0)
     return exit_code
+
+
+def cmd_retry_delivery(args) -> int:
+    settings = load_settings()
+    project = meta_db.get_project(settings, args.project)
+    if not project:
+        print(f"No project named '{args.project}'. Run `list-projects` to see them.")
+        return 1
+    run = meta_db.get_retryable_run(settings, project_name=project["name"], run_id=args.run_id)
+    if not run:
+        print(f"No incomplete delivery found for '{project['name']}' "
+              "(nothing to retry — latest runs delivered fully, or no runs yet).")
+        return 1
+    if run.get("project_name") and run["project_name"] != project["name"]:
+        print(f"Run #{run['id']} belongs to project '{run['project_name']}', not '{project['name']}'.")
+        return 1
+    print(f"▶ Retrying delivery for run #{run['id']} ({project['name']}) — "
+          "only missing email parts / Drive upload will be attempted.")
+    with run_lock(settings):
+        result = retry_delivery(
+            settings, project, run, interactive_drive=args.interactive_drive_auth,
+        )
+    print(f"  status: {result['status']}")
+    if result.get("email_parts_total"):
+        print(f"  email parts: {len(result.get('email_parts_sent') or [])}/"
+              f"{result['email_parts_total']} sent"
+              + (f" (still failed: {', '.join(str(i) for i in result.get('email_parts_failed') or [])})"
+                 if result.get("email_parts_failed") else ""))
+    for note in result.get("delivery_notes", []):
+        print(f"  ✓ {note}")
+    for w in result.get("warnings", []):
+        print(f"  ⚠ {w}")
+    if result.get("error_message"):
+        print(f"  ✗ {result['error_message']}")
+    return 0 if result["status"] == "success" else 1
 
 
 def cmd_doctor(args) -> int:
@@ -271,6 +315,14 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--interactive-drive-auth", action="store_true",
                      help="allow the interactive OAuth browser flow during this run (not for cron)")
 
+    rd = sub.add_parser("retry-delivery",
+                        help="re-send only failed email parts / finish Drive upload for a past run")
+    rd.add_argument("project", help="project name whose latest incomplete delivery should be retried")
+    rd.add_argument("--run-id", type=int, default=None, help="retry a specific backup_runs id instead of the latest incomplete")
+    rd.add_argument("--interactive-drive-auth", action="store_true",
+                    help="allow the interactive OAuth browser flow during this retry (not for cron)")
+    rd.set_defaults(fn=cmd_retry_delivery)
+
     sub.add_parser("doctor", help="check mysqldump, DB, Gmail, Drive, disk")
 
     te = sub.add_parser("test-email", help="send a test email")
@@ -292,9 +344,10 @@ def build_parser() -> argparse.ArgumentParser:
                 "list-backups": cmd_list_backups,
                 "edit-project": cmd_edit_project,
                 "delete-project": cmd_delete_project,
+                "retry-delivery": cmd_retry_delivery,
             }[s.prog.split()[-1]] if s.prog.split()[-1] in {
                 "init-db", "add-project", "doctor", "test-email", "test-drive",
-                "run", "list-backups", "edit-project", "delete-project",
+                "run", "list-backups", "edit-project", "delete-project", "retry-delivery",
             } else cmd_list_projects)
     return p
 

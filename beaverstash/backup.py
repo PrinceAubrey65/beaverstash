@@ -17,7 +17,14 @@ from typing import Any, Callable
 
 from . import db as meta_db
 from .config import Settings
-from .mailer import GMAIL_SAFE_ATTACHMENT_BYTES, build_backup_body, parse_recipients, send_email
+from .mailer import (
+    GMAIL_SAFE_ATTACHMENT_BYTES,
+    build_backup_body,
+    build_backup_html,
+    make_message_id,
+    parse_recipients,
+    send_email,
+)
 from .utils import dir_size, human_size, rotate_backups, slugify, split_file
 
 DUMP_ARCNAME = "database.sql"
@@ -177,6 +184,281 @@ def estimate_project(project: dict, backups_root: Path) -> dict:
     return {"total_bytes": total, "per_folder": per_folder, "warnings": warnings}
 
 
+# ---------------------------------------------------------------- delivery
+
+def _email_state(result: dict) -> dict:
+    state = result.setdefault("delivery_state", {})
+    return state.setdefault("email", {"sent": [], "failed": [], "attempts": 0})
+
+
+def _drive_state(result: dict) -> dict:
+    state = result.setdefault("delivery_state", {})
+    return state.setdefault("drive", {"complete": False, "attempted": False, "attempts": 0})
+
+
+def _sync_part_counts(result: dict, total: int) -> None:
+    estate = _email_state(result)
+    sent = sorted(estate.get("sent") or [])
+    result["email_parts_total"] = total
+    result["email_parts_sent"] = sent
+    result["email_parts_failed"] = [i for i in range(1, total + 1) if i not in sent]
+    result["split_parts"] = estate.get("part_names") or result.get("split_parts") or []
+
+
+def _deliver_drive(settings, project, zip_path, result, errors, drive_fn, interactive_drive) -> None:
+    dstate = _drive_state(result)
+    if dstate.get("complete") and result.get("drive_file_id"):
+        result["delivery_notes"].append("Google Drive: already uploaded (skipped on retry).")
+        return
+    attempts_allowed = max(1, int(getattr(settings, "drive_retries", 2) or 1))
+    slug = project.get("slug") or slugify(project["name"])
+    last_exc = None
+    for _attempt in range(attempts_allowed):
+        dstate["attempted"] = True
+        dstate["attempts"] = int(dstate.get("attempts") or 0) + 1
+        try:
+            uploader = drive_fn
+            if uploader is None:
+                from .drive import upload_backup
+
+                uploader = lambda p: upload_backup(  # noqa: E731
+                    settings, p, project.get("drive_folder_name") or slug,
+                    folder_id=project.get("drive_folder_id"), interactive=interactive_drive,
+                )
+            up = uploader(zip_path)
+            result["drive_file_id"] = up.get("id")
+            result["drive_file_url"] = up.get("webViewLink") or result.get("drive_file_url") or ""
+            dstate.update({"complete": True, "file_id": result["drive_file_id"],
+                           "url": result["drive_file_url"]})
+            if up.get("folder_id") and up["folder_id"] != project.get("drive_folder_id"):
+                try:
+                    meta_db.update_project(settings, project["id"], {"drive_folder_id": up["folder_id"]})
+                    project["drive_folder_id"] = up["folder_id"]
+                except Exception:
+                    pass
+            if up.get("skipped_existing"):
+                result["delivery_notes"].append("Google Drive: file already present with same size (reused, not re-uploaded).")
+            elif up.get("replaced_existing"):
+                result["delivery_notes"].append("Google Drive: replaced incomplete earlier upload.")
+            else:
+                result["delivery_notes"].append("Uploaded to Google Drive.")
+            return
+        except Exception as exc:
+            last_exc = exc
+    dstate["complete"] = False
+    result["status"] = "partial"
+    errors.append(f"Drive upload failed: {last_exc}")
+
+
+def _deliver_email(settings, project, zip_path, result, errors, mailer_fn) -> None:
+    """Send the backup by email: one message per split part, all threaded
+    into a single conversation; retry rounds re-send ONLY failed parts.
+    Honors previously sent parts in result['delivery_state'] (retry-delivery).
+    """
+    recipients = parse_recipients(project.get("email_to"))
+    estate = _email_state(result)
+    sent: set[int] = set(estate.get("sent") or [])
+    if not recipients:
+        errors.append("Email delivery failed: no recipients configured for this project.")
+        result["status"] = "partial"
+        return
+
+    zip_size = zip_path.stat().st_size
+    # reuse the original chunk size on retries so part boundaries match what
+    # the recipient already received
+    threshold = estate.get("chunk_bytes")
+    if not threshold:
+        split_mb = int(project.get("split_size_mb") or settings.default_split_size_mb or 20)
+        threshold = min(split_mb * 1024 * 1024, GMAIL_SAFE_ATTACHMENT_BYTES)
+        estate["chunk_bytes"] = threshold
+    threshold = int(threshold)
+    retry_rounds = max(0, int(getattr(settings, "delivery_retries", 1) or 0))
+
+    base_subject = (f"[{result['status']}] Beaverstash backup: {project['name']} "
+                    f"({human_size(zip_size)})")
+
+    if zip_size <= threshold:
+        estate["mode"] = "single"
+        _sync_part_counts(result, 1)
+        if 1 in sent:
+            result["delivery_notes"].append("Email: already sent (skipped on retry).")
+            result["email_sent"] = True
+            return
+        subject = base_subject
+        result["finished_at"] = datetime.now().isoformat(timespec="seconds")
+        msg_id = make_message_id(settings, project["name"])
+        estate.setdefault("part_message_ids", {})["1"] = msg_id
+        body_result = {**result, "status": result["status"]}
+        try:
+            estate["attempts"] = int(estate.get("attempts") or 0) + 1
+            mailer_fn(
+                settings, recipients, subject,
+                build_backup_body(body_result, settings),
+                attachment_paths=[zip_path],
+                html_body=build_backup_html(body_result, settings),
+                message_id=msg_id,
+            )
+            sent.add(1)
+            estate["sent"] = sorted(sent)
+            estate["failed"] = []
+            result["delivery_notes"].append("Email sent with zip attached.")
+            result["email_sent"] = True
+        except Exception as exc:
+            estate["failed"] = [1]
+            result["status"] = "partial"
+            errors.append(f"Email delivery failed: {exc}")
+        _sync_part_counts(result, 1)
+        return
+
+    # --- split mode: one threaded email per part ---
+    estate["mode"] = "split"
+    thread_id = estate.get("thread_id") or make_message_id(settings, project["name"])
+    estate["thread_id"] = thread_id
+    part_ids: dict[str, str] = {str(k): v for k, v in (estate.get("part_message_ids") or {}).items()}
+    with tempfile.TemporaryDirectory(prefix="beaverstash-mail-", dir=str(zip_path.parent)) as td:
+        parts = split_file(zip_path, threshold, Path(td))
+        total = len(parts)
+        estate["part_names"] = [p.name for p in parts]
+        _sync_part_counts(result, total)
+        base_subject += f", {total} parts"
+        for round_no in range(retry_rounds + 1):
+            pending = [i for i in range(1, total + 1) if i not in sent]
+            if not pending:
+                break
+            if round_no > 0:
+                result["delivery_notes"].append(
+                    f"Email retry round {round_no}: re-sending only failed part(s) "
+                    f"{', '.join(str(i) for i in pending)}.")
+            for idx in pending:
+                part = parts[idx - 1]
+                is_first = idx == 1
+                msg_id = thread_id if (is_first and str(idx) not in part_ids) else make_message_id(settings, project["name"])
+                # References: thread root + ids of all earlier parts (best effort)
+                refs = [thread_id]
+                for prev in range(1, idx):
+                    pid = part_ids.get(str(prev))
+                    if pid and pid not in refs:
+                        refs.append(pid)
+                in_reply_to = None if (is_first and msg_id == thread_id) else (
+                    part_ids.get(str(idx - 1)) or thread_id)
+                subject = base_subject if is_first else f"Re: {base_subject}"
+                result["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                body_result = {**result, "status": result["status"],
+                               "_part_index": idx, "_part_total": total}
+                body = build_backup_body(body_result, settings)
+                html_body = build_backup_html(body_result, settings)
+                try:
+                    estate["attempts"] = int(estate.get("attempts") or 0) + 1
+                    mailer_fn(
+                        settings, recipients, subject, body,
+                        attachment_paths=[part],
+                        html_body=html_body,
+                        message_id=msg_id,
+                        in_reply_to=in_reply_to,
+                        references=refs,
+                    )
+                    part_ids[str(idx)] = msg_id
+                    sent.add(idx)
+                    estate["sent"] = sorted(sent)
+                    estate["failed"] = [i for i in range(1, total + 1) if i not in sent]
+                except Exception as exc:
+                    part_ids.setdefault(str(idx), msg_id)
+                    estate["failed"] = [i for i in range(1, total + 1) if i not in sent]
+                    result["status"] = "partial"
+                    errors.append(f"Email part {idx}/{total} ({part.name}) failed: {exc}")
+                estate["part_message_ids"] = part_ids
+                _sync_part_counts(result, total)
+    estate["failed"] = [i for i in range(1, total + 1) if i not in sent]
+    result["email_sent"] = not estate["failed"]
+    if sent:
+        result["delivery_notes"].append(
+            f"Email sent: {len(sent)}/{total} backup parts "
+            "(one threaded email per part).")
+    _sync_part_counts(result, total)
+
+
+def _deliver(settings, project, zip_path, result, errors, mailer_fn, drive_fn, interactive_drive) -> None:
+    mode = project.get("delivery_mode") or "local"
+    if mode in {"drive", "both"}:
+        _deliver_drive(settings, project, zip_path, result, errors, drive_fn, interactive_drive)
+    if mode in {"email", "both"}:
+        _deliver_email(settings, project, zip_path, result, errors, mailer_fn)
+
+
+def retry_delivery(settings, project, run, mailer_fn=None, drive_fn=None,
+                   interactive_drive: bool = False) -> dict:
+    """Re-attempt ONLY the missing delivery for an existing zip on disk:
+    email parts not yet sent, and Drive upload only if not already complete.
+    Does not re-dump or re-zip. Updates the original backup_runs row."""
+    zip_path = Path(run.get("zip_path") or "")
+    if not zip_path.is_file():
+        raise RuntimeError(
+            f"Backup zip for run #{run.get('id')} not found on disk: {zip_path} "
+            "(it may have been rotated away — run a fresh backup instead).")
+    mailer_fn = mailer_fn or send_email
+    state = run.get("delivery_state")
+    if isinstance(state, str):
+        try:
+            state = json.loads(state) if state.strip() else {}
+        except Exception:
+            state = {}
+    state = state or {}
+    started = run.get("started_at")
+    result: dict[str, Any] = {
+        "project_name": project["name"],
+        "project_path": project["path"],
+        "folders": list(project.get("folders") or []),
+        "database_name": project.get("database_name"),
+        "started_at": started.isoformat(timespec="seconds") if hasattr(started, "isoformat") else str(started or ""),
+        "finished_at": None,
+        "status": "success",
+        "zip_path": str(zip_path),
+        "zip_size_bytes": zip_path.stat().st_size,
+        "db_dump_size_bytes": run.get("db_dump_size_bytes"),
+        "manifest": run.get("manifest"),
+        "email_sent": bool(run.get("email_sent")),
+        "drive_file_id": run.get("drive_file_id") or (state.get("drive") or {}).get("file_id"),
+        "drive_file_url": run.get("drive_file_url") or (state.get("drive") or {}).get("url") or "",
+        "warnings": [],
+        "delivery_notes": [f"Retry of run #{run.get('id')} delivery (zip reused, no re-backup)."],
+        "delivery_state": state,
+        "email_parts_total": 0, "email_parts_sent": [], "email_parts_failed": [],
+        "split_parts": (state.get("email") or {}).get("part_names") or [],
+        "rotated_out": [],
+        "keep_last_n": project.get("keep_last_n", settings.default_keep_last_n),
+        "error_message": None,
+    }
+    # seed counts from previous state so builders show overall progress
+    prev_email = state.get("email") or {}
+    prev_sent = sorted(prev_email.get("sent") or [])
+    prev_total = len(prev_email.get("part_names") or [])
+    if prev_total:
+        _sync_part_counts(result, prev_total)
+    errors: list[str] = []
+    _deliver(settings, project, zip_path, result, errors, mailer_fn, drive_fn, interactive_drive)
+    mode = project.get("delivery_mode") or "local"
+    email_ok = mode not in {"email", "both"} or result["email_sent"]
+    drive_ok = mode not in {"drive", "both"} or bool(_drive_state(result).get("complete"))
+    result["status"] = "success" if (email_ok and drive_ok and not errors) else "partial"
+    if errors:
+        result["error_message"] = "; ".join(errors)
+    result["finished_at"] = datetime.now().isoformat(timespec="seconds")
+    if run.get("id"):
+        try:
+            meta_db.finish_run(
+                settings, run["id"],
+                status=result["status"],
+                email_sent=1 if result["email_sent"] else 0,
+                drive_file_id=result["drive_file_id"],
+                drive_file_url=result["drive_file_url"],
+                delivery_state=result["delivery_state"],
+                error_message=result["error_message"],
+            )
+        except Exception as exc:
+            result["warnings"].append(f"Could not update run #{run['id']} in metadata DB: {exc}")
+    return result
+
+
 # ---------------------------------------------------------------- orchestration
 
 def run_project_backup(
@@ -210,6 +492,10 @@ def run_project_backup(
         "drive_file_url": None,
         "warnings": [],
         "delivery_notes": [],
+        "delivery_state": {},
+        "email_parts_total": 0,
+        "email_parts_sent": [],
+        "email_parts_failed": [],
         "split_parts": [],
         "rotated_out": [],
         "keep_last_n": project.get("keep_last_n", settings.default_keep_last_n),
@@ -269,80 +555,13 @@ def run_project_backup(
         result["error_message"] = str(exc)
 
     # ---- delivery (only if zip was created) ----
+    # Drive first so the email can include the link; email parts are threaded
+    # into one conversation and failed parts are retried in-run, then remain
+    # resumable later via `backup.py retry-delivery <project>` (delivery_state
+    # persisted on the backup_runs row — see finish_run below).
     if zip_path and zip_path.exists() and result["status"] == "success":
-        mode = project.get("delivery_mode") or "local"
-        recipients = parse_recipients(project.get("email_to"))
-        # Drive first so the email can include the link
-        if mode in {"drive", "both"}:
-            try:
-                uploader = drive_fn
-                if uploader is None:
-                    from .drive import upload_backup
-
-                    uploader = lambda p: upload_backup(  # noqa: E731
-                        settings, p, project.get("drive_folder_name") or slug,
-                        folder_id=project.get("drive_folder_id"), interactive=interactive_drive,
-                    )
-                up = uploader(zip_path)
-                result["drive_file_id"] = up.get("id")
-                result["drive_file_url"] = up.get("webViewLink") or ""
-                if up.get("folder_id") and up["folder_id"] != project.get("drive_folder_id"):
-                    try:
-                        meta_db.update_project(settings, project["id"], {"drive_folder_id": up["folder_id"]})
-                    except Exception:
-                        pass
-                result["delivery_notes"].append("Uploaded to Google Drive.")
-            except Exception as exc:
-                result["status"] = "partial"
-                errors.append(f"Drive upload failed: {exc}")
-        if mode in {"email", "both"}:
-            try:
-                attachments: list[Path] = [zip_path]
-                split_mb = int(project.get("split_size_mb") or settings.default_split_size_mb or 20)
-                threshold = min(split_mb * 1024 * 1024, GMAIL_SAFE_ATTACHMENT_BYTES)
-                if zip_path.stat().st_size > threshold:
-                    # One email PER PART — attaching every part to a single
-                    # message would exceed Gmail's 25 MB limit (552 error).
-                    with tempfile.TemporaryDirectory(prefix="beaverstash-mail-", dir=str(project_dir)) as td:
-                        parts = split_file(zip_path, threshold, Path(td))
-                        result["split_parts"] = [str(p) for p in parts]
-                        sent_parts = 0
-                        for idx, part in enumerate(parts, 1):
-                            result["finished_at"] = datetime.now().isoformat(timespec="seconds")
-                            subject = (f"[{result['status']}] Beaverstash backup: {project['name']} "
-                                       f"({human_size(zip_path.stat().st_size)}, part {idx}/{len(parts)})")
-                            body = build_backup_body({**result, "status": result["status"]}, settings)
-                            body += (f"\nThis email contains part {idx} of {len(parts)}: {part.name}\n"
-                                     f"Please download all {len(parts)} part emails to reassemble the backup.\n")
-                            # part file must survive until its send completes
-                            try:
-                                mailer_fn(settings, recipients, subject, body, attachment_paths=[part])
-                                sent_parts += 1
-                            except Exception as exc:
-                                result["status"] = "partial"
-                                errors.append(f"Email part {idx}/{len(parts)} ({part.name}) failed: {exc}")
-                        if sent_parts:
-                            result["delivery_notes"].append(
-                                f"Email sent: {sent_parts}/{len(parts)} backup parts "
-                                "(one separate email per part).")
-                        result["email_sent"] = sent_parts == len(parts)
-                        attachments = []
-                    # parts are temp copies; the real zip stays under backups/<project>/
-                    result["split_parts"] = [Path(p).name for p in result["split_parts"]]
-                if attachments:
-                    result["finished_at"] = datetime.now().isoformat(timespec="seconds")
-                    subject = (f"[{result['status']}] Beaverstash backup: {project['name']} "
-                               f"({human_size(zip_path.stat().st_size)})")
-                    mailer_fn(
-                        settings, recipients, subject,
-                        build_backup_body({**result, "status": result["status"]}, settings),
-                        attachment_paths=attachments,
-                    )
-                    result["delivery_notes"].append("Email sent with zip attached.")
-                    result["email_sent"] = True
-            except Exception as exc:
-                result["status"] = "partial"
-                errors.append(f"Email delivery failed: {exc}")
+        _deliver(settings, project, zip_path, result, errors,
+                 mailer_fn, drive_fn, interactive_drive)
 
     if errors and result["status"] == "success":
         result["status"] = "partial"
@@ -359,6 +578,8 @@ def run_project_backup(
                     settings, recipients,
                     f"[failed] Beaverstash backup: {project['name']}",
                     build_backup_body(result, settings),
+                    html_body=build_backup_html(result, settings),
+                    message_id=make_message_id(settings, project["name"]),
                 )
                 result["email_sent"] = True
             except Exception as exc:
@@ -376,6 +597,7 @@ def run_project_backup(
                 email_sent=1 if result["email_sent"] else 0,
                 drive_file_id=result["drive_file_id"],
                 drive_file_url=result["drive_file_url"],
+                delivery_state=result.get("delivery_state") or {},
                 error_message=result["error_message"] or ("; ".join(errors) if errors else None),
             )
         except Exception as exc:

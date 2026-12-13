@@ -49,6 +49,8 @@ class Settings:
     # defaults
     default_keep_last_n: int = 3
     default_split_size_mb: int = 20
+    delivery_retries: int = 1   # extra in-run rounds that re-send only failed email parts
+    drive_retries: int = 2      # total Drive upload attempts per run before giving up
     backups_root: Path = REPO_ROOT / "backups"
     server_label: str = ""
 
@@ -121,6 +123,8 @@ def load_settings(env_path: Path | None = None) -> Settings:
         google_drive_root_folder=os.getenv("GOOGLE_DRIVE_ROOT_FOLDER", "Beaverstash Backups"),
         default_keep_last_n=int(os.getenv("DEFAULT_KEEP_LAST_N", "3") or 3),
         default_split_size_mb=int(os.getenv("DEFAULT_SPLIT_SIZE_MB", "20") or 20),
+        delivery_retries=int(os.getenv("DELIVERY_RETRIES", "1") or 0),
+        drive_retries=int(os.getenv("DRIVE_RETRIES", "2") or 1),
         backups_root=backups_root,
         server_label=os.getenv("SERVER_LABEL", ""),
     )

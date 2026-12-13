@@ -68,9 +68,30 @@ Each run produces one zip — `backups/<project>/<project>_YYYY-MM-DD_HHMMSS.zip
 — containing the selected folders, `database.sql`, and `manifest.json`.
 Only the last 3 zips are kept locally. Email delivery splits oversized zips
 into numbered parts and sends **one separate email per part** (Gmail's 25 MB
-message limit applies per email), with reassembly instructions in each;
-Drive copies are kept indefinitely. Every run (success/failure/partial) is recorded in the
-`backup_runs` table and reported by email when email delivery is configured.
+message limit applies per email), all **threaded into a single Gmail
+conversation** (same subject + `References` headers; part 1 is the root, the
+rest are `Re:` replies), with a styled HTML report + reassembly instructions
+in each. Drive copies are kept indefinitely. Every run (success/failure/partial)
+is recorded in the `backup_runs` table and reported by email when email
+delivery is configured.
+
+### If delivery partially fails
+
+Delivery state (which email parts were sent, the thread id, chunk size, and
+Drive status) is stored on the run's `backup_runs` row, so an incomplete
+delivery can be resumed **without re-dumping or re-zipping**:
+
+```bash
+backup.py retry-delivery <project>            # latest incomplete run
+backup.py retry-delivery <project> --run-id N # a specific run
+```
+
+Only the missing email parts are re-sent (into the same thread), and the
+Drive upload is skipped if the file is already complete there — Drive uploads
+are resumable per chunk with retry/backoff and idempotent by filename+size.
+Within a run, failed parts get extra retry rounds automatically
+(`DELIVERY_RETRIES`, default 1). The zip must still exist locally (retry
+before rotation pushes it out of the last 3).
 
 ## Other commands
 
@@ -79,6 +100,7 @@ backup.py list-projects
 backup.py edit-project <name>
 backup.py delete-project <name>     # zip files on disk are kept
 backup.py list-backups [project]    # recent runs from the metadata DB
+backup.py retry-delivery <project>  # re-send only failed parts / finish Drive upload
 backup.py doctor                    # mysqldump / DB / Gmail / Drive / disk / paths
 backup.py test-email <address>
 backup.py test-drive [--interactive]

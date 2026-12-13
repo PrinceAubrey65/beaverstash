@@ -62,6 +62,7 @@ SCHEMA = [
         drive_file_id       VARCHAR(255) NULL,
         drive_file_url      VARCHAR(1024) NULL,
         triggered_by        VARCHAR(50) NULL,
+        delivery_state      JSON NULL,
         error_message       TEXT NULL,
         CONSTRAINT fk_runs_project FOREIGN KEY (project_id)
             REFERENCES projects(id) ON DELETE SET NULL
@@ -132,6 +133,29 @@ def init_db(settings: Settings) -> None:
         with conn.cursor() as cur:
             for stmt in SCHEMA:
                 cur.execute(stmt)
+            _migrate(settings, cur)
+
+
+def _migrate(settings: Settings, cur) -> None:
+    """Add columns introduced after a database was first created (idempotent)."""
+    cur.execute(
+        "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'backup_runs'",
+        (settings.db_name,),
+    )
+    existing = {r["COLUMN_NAME"] for r in cur.fetchall()}
+    if "delivery_state" not in existing:
+        cur.execute("ALTER TABLE backup_runs ADD COLUMN delivery_state JSON NULL")
+
+
+def ensure_migrated(settings: Settings) -> None:
+    """Called before run writes so databases created by older versions gain
+    new columns without a manual init-db. One cheap INFORMATION_SCHEMA query
+    per call; requires ALTER privilege on the metadata DB (normal for its
+    owner user)."""
+    with meta_conn(settings) as conn:
+        with conn.cursor() as cur:
+            _migrate(settings, cur)
 
 
 def ping(settings: Settings) -> None:
@@ -272,6 +296,7 @@ def list_user_databases(settings: Settings) -> list[str]:
 # ---------------------------------------------------------------- runs
 
 def start_run(settings: Settings, project: dict, triggered_by: str) -> int:
+    ensure_migrated(settings)
     with meta_conn(settings) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -283,13 +308,15 @@ def start_run(settings: Settings, project: dict, triggered_by: str) -> int:
 
 
 def finish_run(settings: Settings, run_id: int, **fields: Any) -> None:
+    ensure_migrated(settings)
     allowed = {
         "status", "zip_path", "zip_size_bytes", "db_dump_size_bytes", "manifest",
-        "email_sent", "drive_file_id", "drive_file_url", "error_message",
+        "email_sent", "drive_file_id", "drive_file_url", "error_message", "delivery_state",
     }
     fields = {k: v for k, v in fields.items() if k in allowed}
-    if fields.get("manifest") is not None and not isinstance(fields["manifest"], str):
-        fields["manifest"] = json.dumps(fields["manifest"])
+    for key in ("manifest", "delivery_state"):
+        if fields.get(key) is not None and not isinstance(fields[key], str):
+            fields[key] = json.dumps(fields[key])
     with meta_conn(settings) as conn:
         with conn.cursor() as cur:
             if fields:
@@ -317,4 +344,67 @@ def list_runs(settings: Settings, project_name: str | None = None, limit: int = 
                 cur.execute(
                     "SELECT * FROM backup_runs ORDER BY id DESC LIMIT %s", (limit,)
                 )
-            return cur.fetchall()
+            rows = cur.fetchall()
+            for row in rows:
+                row["delivery_state"] = _parse_state(row.get("delivery_state"))
+            return rows
+
+
+def get_run(settings: Settings, run_id: int) -> dict | None:
+    with meta_conn(settings) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM backup_runs WHERE id = %s", (run_id,))
+            row = cur.fetchone()
+            if row:
+                row["delivery_state"] = _parse_state(row.get("delivery_state"))
+            return row
+
+
+def _parse_state(raw: Any) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def delivery_incomplete(state: dict) -> bool:
+    """True if a stored delivery_state shows email parts or Drive still owed."""
+    email = state.get("email") or {}
+    if email.get("failed"):
+        return True
+    drive = state.get("drive") or {}
+    if drive.get("attempted") and not drive.get("complete"):
+        return True
+    return False
+
+
+def get_retryable_run(settings: Settings, project_name: str | None = None,
+                      run_id: int | None = None) -> dict | None:
+    """Latest run whose delivery is incomplete (for `retry-delivery`).
+
+    With run_id, returns that run regardless (explicit operator choice);
+    without, the newest partial/failed run for the project that still owes
+    email parts or a Drive upload.
+    """
+    if run_id is not None:
+        return get_run(settings, run_id)
+    ensure_migrated(settings)
+    runs = list_runs(settings, project_name=project_name, limit=50)
+    for run in runs:
+        if run.get("status") not in ("partial", "failed"):
+            continue
+        state = _parse_state(run.get("delivery_state"))
+        if delivery_incomplete(state):
+            run["delivery_state"] = state
+            return run
+        # runs recorded before delivery_state existed: a partial run with an
+        # email/drive error is still worth retrying from scratch delivery
+        if not state and run.get("zip_path"):
+            run["delivery_state"] = state
+            return run
+    return None
