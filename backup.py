@@ -30,11 +30,13 @@ import sys
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from beaverstash import __version__, db as meta_db
 from beaverstash.backup import mysqldump_path, retry_delivery, run_project_backup
 from beaverstash.config import load_settings
-from beaverstash.picker import choose, is_interactive_tty
+from beaverstash.picker import is_interactive_tty
+from beaverstash.ui import BACK, App, QuitApp, Section
 from beaverstash.utils import human_size
 
 
@@ -453,7 +455,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  python backup.py retry-delivery my-project re-send only parts that failed to send\n"
             "\n"
             "INTERACTIVE MODE\n"
-            "  python backup.py                     arrow-key menu of commands (terminal only)\n"
+            "  python backup.py                     full-screen menu (Enter opens a screen,\n"
+            "                                       ←/Esc goes back, q quits; terminal only)\n"
             "\n"
             "HELP & OPTIONS\n"
             "  python backup.py help                 list every command (this screen)\n"
@@ -524,15 +527,25 @@ def build_parser() -> argparse.ArgumentParser:
               "edit a project's settings interactively",
               description=("Change path, folders, database, delivery method,\n"
                            "recipients, retention, zip password, or enabled state.\n"
-                           "Pressing Enter keeps the current value."),
-              epilog="example:\n  python backup.py edit-project my-project")
+                           "Pressing Enter keeps the current value.\n"
+                           "Tip: bare `python backup.py` opens the interactive menu,\n"
+                           "where Projects → Edit a project lets you choose from a\n"
+                           "list instead of typing a name."),
+              epilog=("examples:\n"
+                      "  python backup.py edit-project my-project\n"
+                      "  python backup.py                     # then Projects → Edit a project"))
     ep.add_argument("name", help="project name (see list-projects)")
 
     dp = _sub("delete-project",
               "delete a project (zip files on disk are kept)",
               description=("Remove the project from the metadata database.\n"
-                           "Backup zips under backups/<project>/ are NOT deleted."),
-              epilog="example:\n  python backup.py delete-project my-project")
+                           "Backup zips under backups/<project>/ are NOT deleted.\n"
+                           "Tip: bare `python backup.py` opens the interactive menu,\n"
+                           "where Projects → Delete a project lets you choose from a\n"
+                           "list instead of typing a name."),
+              epilog=("examples:\n"
+                      "  python backup.py delete-project my-project\n"
+                      "  python backup.py                     # then Projects → Delete a project"))
     dp.add_argument("name", help="project name (see list-projects)")
 
     lb = _sub("list-backups",
@@ -668,90 +681,478 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _pause_before_menu() -> None:
-    """Let the user read a command's output before the menu clears the screen."""
+# ---------------------------------------------------------------- interactive mode
+
+_ALL = object()
+
+
+def _exception_text(exc: BaseException) -> str:
+    """Short human text for a command that stopped early."""
+    if isinstance(exc, KeyboardInterrupt):
+        return "Cancelled."
+    if isinstance(exc, SystemExit):
+        code = exc.code
+        return code if isinstance(code, str) and code else "Cancelled."
+    return str(exc) or exc.__class__.__name__
+
+
+def _capture(fn, *args, **kwargs) -> tuple[int, str]:
+    """Run a quick command with stdout captured for a scrollable text screen."""
+    import contextlib
+    import io
+
+    buf = io.StringIO()
+    code = 0
+    with contextlib.redirect_stdout(buf):
+        try:
+            result = fn(*args, **kwargs)
+            if isinstance(result, int):
+                code = result
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+            message = _exception_text(exc)
+            if message != "Cancelled.":
+                print(f"✗ {message}")
+        except Exception as exc:
+            code = 1
+            print(f"✗ Error: {exc}")
+    return code, buf.getvalue().rstrip("\n")
+
+
+def _show_text(app, title: str, text: str) -> None:
+    app.textview(title, text.strip() or "(no output)")
+
+
+def _run_live_here(app, fn, *, pause_text: str, intro: str | None = None) -> bool:
+    """Run a live command; a user cancellation returns to the current screen."""
     try:
-        input("\nPress Enter to return to the menu…")
-    except (EOFError, KeyboardInterrupt):
-        print()
+        app.run_live(fn, pause_text=pause_text, intro=intro)
+        return True
+    except (SystemExit, EOFError, KeyboardInterrupt):
+        return False
+
+
+def _project_hint(project: dict) -> str:
+    bits: list[str] = []
+    if project.get("path"):
+        bits.append(str(project["path"]))
+    mode = project.get("delivery_mode") or "local"
+    bits.append(mode if mode != "local" else "local only")
+    if project.get("database_name"):
+        bits.append(f"db {project['database_name']}")
+    if not project.get("enabled"):
+        bits.append("DISABLED")
+    return " · ".join(bits)
+
+
+def _project_options(projects: list[dict]) -> list[tuple[str, str, str]]:
+    return [(p["name"], p["name"], _project_hint(p)) for p in projects]
+
+
+def _projects_or_message(app, title: str, *, enabled_only: bool = False):
+    try:
+        settings = load_settings()
+        projects = meta_db.list_projects(settings, enabled_only=enabled_only)
+    except Exception as exc:
+        app.message(title, [
+            "✗ Could not load projects.",
+            "",
+            str(exc),
+            "",
+            "Check .env and the metadata DB, then run the doctor.",
+        ])
+        return None
+    if not projects:
+        if enabled_only:
+            app.message(title, [
+                "No enabled projects.",
+                "",
+                "Use Projects → Edit a project to enable one.",
+            ])
+        else:
+            app.message(title, [
+                "No projects configured yet.",
+                "",
+                "Use Projects → Add a new project first.",
+            ])
+        return None
+    return projects
+
+
+def _choose_project(app, title: str, subtitle: str | None = None,
+                    *, enabled_only: bool = False):
+    projects = _projects_or_message(app, title, enabled_only=enabled_only)
+    if projects is None:
+        return BACK
+    return app.choose(title, _project_options(projects), subtitle=subtitle)
+
+
+# -- screens --------------------------------------------------------------
+
+def _add_project(app) -> None:
+    app.run_live(
+        lambda: cmd_add_project(SimpleNamespace()),
+        pause_text="Press any key to return to the menu…",
+        intro="Tip: Ctrl-C cancels this wizard and returns to the menu.",
+    )
+
+
+def _list_projects(app) -> None:
+    _code, text = _capture(cmd_list_projects, SimpleNamespace())
+    _show_text(app, "Projects", text)
+
+
+def _edit_project_screen(app) -> None:
+    while True:
+        name = _choose_project(
+            app, "Edit a project",
+            "Choose a project to edit.",
+        )
+        if name is BACK:
+            return
+        _run_live_here(
+            app,
+            lambda name=name: cmd_edit_project(SimpleNamespace(name=name)),
+            pause_text="Press any key to return to the project list…",
+            intro="Tip: Ctrl-C cancels this wizard and returns to the project list.",
+        )
+
+
+def _delete_project_screen(app) -> None:
+    while True:
+        name = _choose_project(
+            app, "Delete a project",
+            "Choose a project to remove. Zip files on disk are kept.",
+        )
+        if name is BACK:
+            return
+        confirmed = app.confirm(
+            f"Delete '{name}'?",
+            "The project is removed from the metadata DB. Backups on disk are kept.",
+            default=False,
+        )
+        if confirmed is not True:
+            continue
+        _code, text = _capture(cmd_delete_project, SimpleNamespace(name=name))
+        _show_text(app, "Delete a project", text)
+
+
+def _run_backup(app, *, dry_run: bool = False, one: bool = False) -> None:
+    name = None
+    if one:
+        title = "Preview one project" if dry_run else "Back up one project"
+        name = _choose_project(
+            app, title,
+            "Choose an enabled project to preview." if dry_run
+            else "Choose an enabled project to back up.",
+            enabled_only=True,
+        )
+        if name is BACK:
+            return
+    else:
+        title = "Preview backup sizes" if dry_run else "Back up all projects"
+        projects = _projects_or_message(app, title, enabled_only=True)
+        if projects is None:
+            return
+        if not dry_run:
+            confirmed = app.confirm(
+                "Back up all projects now?",
+                f"{len(projects)} enabled project(s) will be backed up now. "
+                "This can take a while.",
+                default=True,
+            )
+            if confirmed is not True:
+                return
+    app.run_live(
+        lambda: cmd_run(SimpleNamespace(
+            all=not one, project=None if not one else name,
+            dry_run=dry_run, interactive_drive_auth=False,
+        )),
+        pause_text="Press any key to return to the menu…",
+    )
+
+
+def _project_filter(app, title: str, subtitle: str):
+    projects = _projects_or_message(app, title)
+    if projects is None:
+        return BACK
+    options: list = [(_ALL, "All projects", "")]
+    options.extend(_project_options(projects))
+    return app.choose(title, options, subtitle=subtitle)
+
+
+def _history_screen(app) -> None:
+    while True:
+        choice = _project_filter(
+            app, "Recent backup runs",
+            "Show recent runs for all projects or for one project.",
+        )
+        if choice is BACK:
+            return
+        project = None if choice is _ALL else choice
+        _code, text = _capture(cmd_list_backups, SimpleNamespace(project=project))
+        _show_text(app, f"Backup runs — {project or 'all projects'}", text)
+
+
+def _emails_screen(app) -> None:
+    while True:
+        choice = _project_filter(
+            app, "Recent emails",
+            "Show recent emails for all projects or for one project.",
+        )
+        if choice is BACK:
+            return
+        project = None if choice is _ALL else choice
+        _code, text = _capture(
+            cmd_list_emails, SimpleNamespace(project=project, limit=20),
+        )
+        _show_text(app, f"Emails — {project or 'all projects'}", text)
+
+
+def _show_email_screen(app) -> None:
+    while True:
+        try:
+            settings = load_settings()
+            rows = meta_db.list_email_log(settings, limit=30)
+        except Exception as exc:
+            app.message("Show an email", ["✗ Could not read the email log.", "",
+                                          str(exc)])
+            return
+        if not rows:
+            app.message("Show an email", [
+                "No emails recorded yet.",
+                "",
+                "Emails are recorded when a backup is delivered.",
+            ])
+            return
+        options = []
+        for row in rows:
+            label = f"#{row['id']}  [{row['status']}]  {row['kind']}"
+            hint = f"{row.get('project_name') or '-'} · {row.get('subject') or ''}"
+            options.append((row["id"], label, hint))
+        email_id = app.choose("Show an email", options,
+                              subtitle="Choose a recorded email to read.")
+        if email_id is BACK:
+            return
+        _code, text = _capture(cmd_show_email, SimpleNamespace(id=email_id))
+        _show_text(app, f"Email #{email_id}", text)
+
+
+def _retry_screen(app) -> None:
+    while True:
+        try:
+            settings = load_settings()
+            projects = meta_db.list_projects(settings)
+        except Exception as exc:
+            app.message("Retry a delivery", ["✗ Could not load projects.", "",
+                                             str(exc)])
+            return
+        options = []
+        for project in projects:
+            try:
+                run = meta_db.get_retryable_run(settings, project_name=project["name"])
+            except Exception:
+                run = None
+            if run:
+                hint = (f"run #{run['id']} · {run.get('started_at') or ''}"
+                        f" · {run.get('status')}")
+                options.append((project["name"], project["name"], hint))
+        if not options:
+            app.message("Retry a delivery", [
+                "Nothing to retry — every recent delivery completed.",
+                "",
+                "Only failed email parts and unfinished Drive uploads need a retry.",
+            ])
+            return
+        name = app.choose(
+            "Retry a delivery", options,
+            subtitle="Only missing email parts and unfinished Drive uploads are re-sent.",
+        )
+        if name is BACK:
+            return
+        _run_live_here(
+            app,
+            lambda name=name: cmd_retry_delivery(SimpleNamespace(
+                project=name, run_id=None, interactive_drive_auth=False,
+            )),
+            pause_text="Press any key to return to the retry list…",
+        )
+
+
+def _migrate_screen(app) -> None:
+    try:
+        settings = load_settings()
+        status = meta_db.migration_status(settings)
+    except Exception as exc:
+        app.message("DB migrations", ["✗ Could not read the schema state.", "",
+                                      str(exc)])
+        return
+    if not status["initialized"]:
+        app.message("DB migrations", [
+            "The metadata database is not initialized yet.",
+            "",
+            "Run: python backup.py init-db",
+        ])
+        return
+    if not status["pending"]:
+        app.message("DB migrations", [
+            f"Schema is up to date (version {status['current']}).",
+        ])
+        return
+    pending = "\n".join(f"{version:03d}  {name}"
+                        for version, name in status["pending"])
+    app.textview("Pending DB migrations", pending,
+                 subtitle="Nothing has been applied yet.")
+    confirmed = app.confirm(
+        "Apply these migrations?",
+        "They are applied once, in order, under a MySQL advisory lock.",
+        default=True,
+    )
+    if confirmed is not True:
+        return
+    _code, text = _capture(
+        cmd_migrate, SimpleNamespace(status=False, check=False, backup=False),
+    )
+    _show_text(app, "DB migrations", text)
+
+
+def _doctor_screen(app) -> None:
+    _code, text = _capture(cmd_doctor, SimpleNamespace())
+    _show_text(app, "Doctor health check", text)
+
+
+def _help_screen(app) -> None:
+    build_parser()  # fills _SUBPARSERS with each command's help page
+    while True:
+        choice = app.choose("Help", [
+            ("command", "Detailed help for one command"),
+            ("full", "Full command reference"),
+        ], subtitle="Pick a help screen.")
+        if choice is BACK:
+            return
+        if choice == "command":
+            options = []
+            for name in COMMAND_NAMES:
+                if name == "help":
+                    continue
+                parser = _SUBPARSERS.get(name)
+                first_line = ""
+                if parser and parser.description:
+                    first_line = parser.description.strip().splitlines()[0]
+                options.append((name, name, first_line))
+            topic = app.choose(
+                "Detailed help", options,
+                subtitle="Choose a command to see its options and examples.",
+            )
+            if topic is BACK:
+                continue  # back to the Help menu
+            _code, text = _capture(cmd_help, SimpleNamespace(topic=topic))
+            _show_text(app, f"Help · {topic}", text)
+        else:
+            _code, text = _capture(cmd_help, SimpleNamespace(topic=None))
+            _show_text(app, "Full command reference", text)
+        # After closing a help text screen, return to the Help menu.
+
+
+_MAIN_MENU = [
+    Section("PROJECTS"),
+    ("add", "Add a new project"),
+    ("list", "List projects"),
+    ("edit", "Edit a project"),
+    ("delete", "Delete a project"),
+    Section("BACKUPS & DELIVERY"),
+    ("run-all", "Back up all projects now"),
+    ("run-one", "Back up one project"),
+    ("dry-run", "Preview backup sizes (dry run)"),
+    ("history", "Recent backup runs"),
+    ("emails", "Recent emails"),
+    ("show-email", "Show an email"),
+    ("retry", "Retry a failed delivery"),
+    Section("SYSTEM"),
+    ("doctor", "Doctor health check"),
+    ("migrate", "Apply DB migrations"),
+    ("help", "Help"),
+    ("exit", "Exit"),
+]
+
+
+def _dispatch_interactive(app, action: str) -> None:
+    if action == "add":
+        _add_project(app)
+    elif action == "list":
+        _list_projects(app)
+    elif action == "edit":
+        _edit_project_screen(app)
+    elif action == "delete":
+        _delete_project_screen(app)
+    elif action == "run-all":
+        _run_backup(app)
+    elif action == "run-one":
+        _run_backup(app, one=True)
+    elif action == "dry-run":
+        _run_backup(app, dry_run=True)
+    elif action == "history":
+        _history_screen(app)
+    elif action == "emails":
+        _emails_screen(app)
+    elif action == "show-email":
+        _show_email_screen(app)
+    elif action == "retry":
+        _retry_screen(app)
+    elif action == "doctor":
+        _doctor_screen(app)
+    elif action == "migrate":
+        _migrate_screen(app)
+    elif action == "help":
+        _help_screen(app)
+
+
+def _interactive_loop(app) -> None:
+    """Run the menu until the user exits or quits."""
+    while True:
+        action = app.choose(
+            "What would you like to do?",
+            _MAIN_MENU,
+            back=False,
+            footer="↑/↓ move   Enter open   q quit",
+        )
+        if action is BACK or action == "exit":
+            return
+        try:
+            _dispatch_interactive(app, action)
+        except QuitApp:
+            raise
+        except (SystemExit, EOFError, KeyboardInterrupt):
+            # Cancelled command/wizard — the menu is still there.
+            continue
+        except Exception as exc:
+            app.message("Something went wrong", [
+                "✗ " + _exception_text(exc),
+                "",
+                "The menu is still here — choose another option, or run the doctor.",
+            ])
 
 
 def cmd_interactive_menu() -> int:
-    """Bare `python backup.py` on a terminal: arrow-key menu of the common
-    commands. Sub-flows that cancel (q / Ctrl-C) return to this menu, and
-    their output stays visible until the user presses Enter."""
-    from types import SimpleNamespace
+    """Bare `python backup.py` on a terminal: full-screen command menu.
 
-    while True:
-        try:
-            action = choose("Beaverstash — what would you like to do?", [
-                ("add", "Add a new project (wizard)"),
-                ("list", "List projects"),
-                ("run-all", "Back up all projects now"),
-                ("dry-run", "Preview backup sizes (dry run — sends nothing)"),
-                ("history", "Show recent backups"),
-                ("emails", "Show recent emails sent"),
-                ("retry", "Retry a failed delivery…"),
-                ("migrate", "Apply pending DB migrations"),
-                ("edit", "Edit a project…"),
-                ("delete", "Delete a project…"),
-                ("doctor", "Run doctor health check"),
-                ("help-command", "Detailed help for one command…"),
-                ("help", "Show full help"),
-                ("exit", "Exit"),
-            ])
-        except SystemExit:
-            print("👋 Bye!")
-            return 0
-        if action == "exit":
-            print("👋 Bye!")
-            return 0
-        try:
-            if action == "add":
-                cmd_add_project(SimpleNamespace())
-            elif action == "list":
-                cmd_list_projects(SimpleNamespace())
-            elif action == "run-all":
-                cmd_run(SimpleNamespace(all=True, project=None, dry_run=False,
-                                        interactive_drive_auth=False))
-            elif action == "dry-run":
-                cmd_run(SimpleNamespace(all=True, project=None, dry_run=True,
-                                        interactive_drive_auth=False))
-            elif action == "history":
-                cmd_list_backups(SimpleNamespace(project=None))
-            elif action == "emails":
-                cmd_list_emails(SimpleNamespace(project=None, limit=20))
-            elif action == "retry":
-                name = input("Project name to retry delivery for: ").strip()
-                if name:
-                    cmd_retry_delivery(SimpleNamespace(project=name, run_id=None,
-                                                      interactive_drive_auth=False))
-            elif action == "migrate":
-                cmd_migrate(SimpleNamespace(status=False, check=False, backup=False))
-            elif action == "edit":
-                name = input("Project name to edit: ").strip()
-                if name:
-                    cmd_edit_project(SimpleNamespace(name=name))
-            elif action == "delete":
-                name = input("Project name to delete: ").strip()
-                if name:
-                    cmd_delete_project(SimpleNamespace(name=name))
-            elif action == "doctor":
-                cmd_doctor(SimpleNamespace())
-            elif action == "help-command":
-                name = input("Command name (e.g. run, migrate, list-emails): ").strip()
-                if name:
-                    if name in COMMAND_NAMES:
-                        cmd_help(SimpleNamespace(topic=name))
-                    else:
-                        print(f"Unknown command '{name}'. Run `help` to see the list.")
-            elif action == "help":
-                cmd_help(SimpleNamespace(topic=None))
-        except (SystemExit, EOFError, KeyboardInterrupt):
-            print("\nCancelled — back to menu.")
-        except Exception as exc:
-            print(f"✗ Error: {exc}")
-        _pause_before_menu()
+    Choosing an option opens its own screen; ←/Esc walks back. Simple
+    commands are captured into a scrollable text screen, while backups and the
+    setup wizard hand the terminal back so their output/input works normally.
+    """
+    try:
+        with App() as app:
+            try:
+                _interactive_loop(app)
+            except QuitApp:
+                pass
+    except KeyboardInterrupt:
+        pass
+    except Exception as exc:
+        print(f"✗ Interactive mode failed: {exc}")
+        return 1
+    print("👋 Bye!")
+    return 0
 
 
 def main(argv=None) -> int:

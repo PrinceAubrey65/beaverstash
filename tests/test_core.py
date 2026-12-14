@@ -26,6 +26,7 @@ from beaverstash.picker import (
     pick_folders,
     validate_relative,
 )
+from beaverstash.ui import BACK, Menu, Section, TextView
 from beaverstash.utils import human_size, rotate_backups, slugify, split_file
 
 
@@ -98,6 +99,23 @@ class TestPickerHelpers(unittest.TestCase):
         self.assertEqual(parse_key_bytes(b"d"), "done")
         self.assertEqual(parse_key_bytes(b"q"), "quit")
         self.assertIsNone(parse_key_bytes(b"z"))
+
+    def test_read_key_reads_whole_escape_sequences(self):
+        import os
+
+        from beaverstash.picker import read_key
+
+        read_fd, write_fd = os.pipe()
+        try:
+            os.write(write_fd, b"\x1b[6~")
+            self.assertEqual(read_key(read_fd), "pagedown")
+            os.write(write_fd, b"\x1b[A")
+            self.assertEqual(read_key(read_fd), "up")
+            os.write(write_fd, b"\x1b")
+            self.assertEqual(read_key(read_fd), "back")  # lone Escape
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
 
     def test_arrow_picker_navigation_and_selection(self):
         with tempfile.TemporaryDirectory() as td:
@@ -309,33 +327,271 @@ class TestHelpCommands(unittest.TestCase):
         self.assertIn("INTERACTIVE MODE", out)
 
 
+class _FakeApp:
+    """Minimal stand-in for beaverstash.ui.App used by menu-flow tests."""
+
+    def __init__(self, choices):
+        self.choices = iter(choices)
+        self.calls = []
+        self.screens = []
+        self.confirms = []
+        self.live = []
+
+    def choose(self, title, options, **kwargs):
+        self.calls.append({"title": title, "options": list(options), **kwargs})
+        value = next(self.choices)
+        return value
+
+    def confirm(self, title, question, default=True):
+        self.confirms.append({"title": title, "question": question, "default": default})
+        return next(self.choices)
+
+    def textview(self, title, text, subtitle=None, footer=None):
+        self.screens.append({"title": title, "text": text})
+
+    def message(self, title, lines, subtitle=None):
+        self.screens.append({"title": title, "text": "\n".join(lines)})
+
+    def run_live(self, fn, *args, **kwargs):
+        kwargs.pop("pause_text", None)
+        kwargs.pop("intro", None)
+        self.live.append(fn)
+        return fn(*args, **kwargs)
+
+
 class TestInteractiveMenu(unittest.TestCase):
-    def test_command_output_pauses_before_menu_redraw(self):
+    PROJECTS = [
+        {"name": "Demo Site", "path": "/var/www/html/demo",
+         "delivery_mode": "email", "database_name": "demo_db", "enabled": 1},
+        {"name": "Blog", "path": "/var/www/html/blog",
+         "delivery_mode": "local", "database_name": None, "enabled": 0},
+    ]
+
+    def _settings(self):
+        return mock.MagicMock()
+
+    def test_list_projects_opens_a_text_screen(self):
         import backup as cli
 
-        with mock.patch.object(cli, "choose", side_effect=["list", "exit"]), \
-                mock.patch.object(cli, "cmd_list_projects") as list_cmd, \
-                mock.patch.object(cli, "_pause_before_menu") as pause, \
-                mock.patch("builtins.print"):
-            self.assertEqual(cli.cmd_interactive_menu(), 0)
-        list_cmd.assert_called_once()
-        pause.assert_called_once()
+        app = _FakeApp(["list", "exit"])
+        with mock.patch.object(cli, "cmd_list_projects") as list_cmd:
+            list_cmd.side_effect = lambda args: print("- Demo Site\n    path: /var/www/html/demo")
+            cli._interactive_loop(app)
+        self.assertEqual(len(app.screens), 1)
+        self.assertIn("Demo Site", app.screens[0]["text"])
+        self.assertEqual(app.screens[0]["title"], "Projects")
 
-    def test_cancelled_or_failed_command_returns_to_menu(self):
+    def test_edit_chooses_from_a_project_list(self):
         import backup as cli
 
-        cases = [
-            ("add", "cmd_add_project", SystemExit(1)),
-            ("doctor", "cmd_doctor", RuntimeError("database unavailable")),
-        ]
-        for action, command, error in cases:
-            with self.subTest(action=action):
-                with mock.patch.object(cli, "choose", side_effect=[action, "exit"]), \
-                        mock.patch.object(cli, command, side_effect=error), \
-                        mock.patch.object(cli, "_pause_before_menu") as pause, \
-                        mock.patch("builtins.print"):
-                    self.assertEqual(cli.cmd_interactive_menu(), 0)
-                pause.assert_called_once()
+        app = _FakeApp(["edit", "Demo Site", BACK, "exit"])
+        with mock.patch.object(cli, "load_settings", return_value=self._settings()), \
+                mock.patch.object(cli.meta_db, "list_projects", return_value=self.PROJECTS), \
+                mock.patch.object(cli, "cmd_edit_project") as edit_cmd:
+            cli._interactive_loop(app)
+        edit_cmd.assert_called_once()
+        self.assertEqual(edit_cmd.call_args.args[0].name, "Demo Site")
+        project_menu = app.calls[1]
+        self.assertEqual(project_menu["title"], "Edit a project")
+        labels = [o[1] for o in project_menu["options"] if not isinstance(o, str)]
+        self.assertIn("Demo Site", labels)
+        self.assertIn("Blog", labels)
+
+    def test_edit_back_returns_to_the_main_menu(self):
+        import backup as cli
+
+        app = _FakeApp(["edit", BACK, "exit"])
+        with mock.patch.object(cli, "load_settings", return_value=self._settings()), \
+                mock.patch.object(cli.meta_db, "list_projects", return_value=self.PROJECTS), \
+                mock.patch.object(cli, "cmd_edit_project") as edit_cmd:
+            cli._interactive_loop(app)
+        edit_cmd.assert_not_called()
+        self.assertEqual(app.calls[-1]["title"], "What would you like to do?")
+
+    def test_edit_cancel_returns_to_the_project_list(self):
+        import backup as cli
+
+        app = _FakeApp(["edit", "Demo Site", BACK, "exit"])
+        with mock.patch.object(cli, "load_settings", return_value=self._settings()), \
+                mock.patch.object(cli.meta_db, "list_projects", return_value=self.PROJECTS), \
+                mock.patch.object(cli, "cmd_edit_project", side_effect=SystemExit(1)):
+            cli._interactive_loop(app)
+        # calls: main, project list, project list again (after cancel), main
+        self.assertEqual(app.calls[2]["title"], "Edit a project")
+        self.assertEqual(app.calls[-1]["title"], "What would you like to do?")
+
+    def test_delete_chooses_a_project_then_confirms(self):
+        import backup as cli
+
+        app = _FakeApp(["delete", "Blog", True, BACK, "exit"])
+        with mock.patch.object(cli, "load_settings", return_value=self._settings()), \
+                mock.patch.object(cli.meta_db, "list_projects", return_value=self.PROJECTS), \
+                mock.patch.object(cli, "cmd_delete_project") as delete_cmd:
+            delete_cmd.return_value = 0
+            delete_cmd.side_effect = lambda args: print(f"deleted {args.name}")
+            cli._interactive_loop(app)
+        delete_cmd.assert_called_once()
+        self.assertEqual(delete_cmd.call_args.args[0].name, "Blog")
+        self.assertFalse(app.confirms[0]["default"])  # deletion defaults to "No"
+        self.assertTrue(any("deleted Blog" in s["text"] for s in app.screens))
+
+    def test_retry_lists_only_projects_with_incomplete_delivery(self):
+        import backup as cli
+
+        app = _FakeApp(["retry", "Blog", "exit"])
+        runs = [None, {"id": 7, "started_at": "2026-12-13 02:00", "status": "partial"}]
+        with mock.patch.object(cli, "load_settings", return_value=self._settings()), \
+                mock.patch.object(cli.meta_db, "list_projects", return_value=self.PROJECTS), \
+                mock.patch.object(cli.meta_db, "get_retryable_run", side_effect=runs), \
+                mock.patch.object(cli, "cmd_retry_delivery") as retry_cmd:
+            cli._interactive_loop(app)
+        retry_cmd.assert_called_once()
+        self.assertEqual(retry_cmd.call_args.args[0].project, "Blog")
+        retry_menu = app.calls[1]
+        values = [o[0] for o in retry_menu["options"]]
+        self.assertEqual(values, ["Blog"])
+        self.assertIn("run #7", retry_menu["options"][0][2])
+
+    def test_run_one_project_passes_the_selected_name(self):
+        import backup as cli
+
+        enabled = [p for p in self.PROJECTS if p["enabled"]]
+        app = _FakeApp(["run-one", "Demo Site", "exit"])
+        with mock.patch.object(cli, "load_settings", return_value=self._settings()), \
+                mock.patch.object(cli.meta_db, "list_projects", return_value=enabled), \
+                mock.patch.object(cli, "cmd_run") as run_cmd:
+            cli._interactive_loop(app)
+        run_cmd.assert_called_once()
+        args = run_cmd.call_args.args[0]
+        self.assertFalse(args.all)
+        self.assertEqual(args.project, "Demo Site")
+        self.assertFalse(args.dry_run)
+
+    def test_cancelled_wizard_returns_to_menu(self):
+        import backup as cli
+
+        app = _FakeApp(["add", "exit"])
+        with mock.patch.object(cli, "cmd_add_project", side_effect=SystemExit(1)):
+            cli._interactive_loop(app)
+        self.assertEqual(app.calls[-1]["title"], "What would you like to do?")
+
+    def test_command_error_is_shown_and_loop_continues(self):
+        import backup as cli
+
+        app = _FakeApp(["doctor", "exit"])
+        with mock.patch.object(cli, "cmd_doctor", side_effect=RuntimeError("database unavailable")):
+            cli._interactive_loop(app)
+        self.assertTrue(any("database unavailable" in s["text"] for s in app.screens))
+        self.assertEqual(app.calls[-1]["title"], "What would you like to do?")
+
+    def test_main_menu_has_sections_and_exit(self):
+        import backup as cli
+
+        sections = [o.title for o in cli._MAIN_MENU if isinstance(o, Section)]
+        values = [o[0] for o in cli._MAIN_MENU if not isinstance(o, Section)]
+        self.assertEqual(sections, ["PROJECTS", "BACKUPS & DELIVERY", "SYSTEM"])
+        self.assertIn("edit", values)
+        self.assertIn("exit", values)
+
+
+class TestUIScreens(unittest.TestCase):
+    def test_menu_skips_sections_and_wraps(self):
+        menu = Menu("Pick", [Section("ONE"), ("a", "Alpha"), ("b", "Beta"),
+                             Section("TWO"), ("c", "Charlie")])
+        self.assertEqual(menu.current.value, "a")
+        menu.handle_key("up")
+        self.assertEqual(menu.current.value, "c")  # wraps past sections
+        menu.handle_key("down")
+        self.assertEqual(menu.current.value, "a")
+        menu.handle_key("end")
+        self.assertEqual(menu.current.value, "c")
+        menu.handle_key("home")
+        menu.handle_key("enter")
+        self.assertTrue(menu.done)
+        self.assertEqual(menu.result, "a")
+
+    def test_menu_left_backs_out_and_q_quits(self):
+        menu = Menu("Pick", [("a", "Alpha")])
+        menu.handle_key("left")
+        self.assertTrue(menu.cancelled)
+        self.assertFalse(menu.quit)
+
+        root = Menu("Root", [("a", "Alpha")], back=False)
+        root.handle_key("back")
+        self.assertTrue(root.quit)
+        self.assertFalse(root.cancelled)
+
+        other = Menu("Pick", [("a", "Alpha")])
+        other.handle_key("quit")
+        self.assertTrue(other.quit)
+
+    def test_app_remembers_menu_position_when_returning(self):
+        import io
+
+        import beaverstash.ui as ui
+
+        app = ui.App(out=io.StringIO(), fd=0)
+        app.draw = lambda lines: None
+        app.size = lambda: (80, 24)
+        options = [("a", "Alpha"), ("b", "Beta")]
+        with mock.patch.object(ui, "read_key", side_effect=["down", "enter", "enter"]):
+            first = app.choose("Pick", options)
+            second = app.choose("Pick", options)
+        self.assertEqual(first, "b")
+        self.assertEqual(second, "b")  # cursor was remembered
+
+    def test_menu_render_has_sections_hints_and_footer(self):
+        menu = Menu("Choose", [
+            Section("PROJECTS"),
+            ("demo", "Demo", "/var/www/html/demo · email"),
+            ("blog", "Blog", "/var/www/html/blog · local"),
+        ])
+        rendered = "\n".join(menu.render(70, 24, color=False))
+        self.assertIn("Beaverstash", rendered)
+        self.assertIn("PROJECTS", rendered)
+        self.assertIn("❯ Demo", rendered)
+        self.assertIn("/var/www/html/demo · email", rendered)
+        self.assertIn("←/Esc back", rendered)
+
+    def test_menu_long_list_windows_around_cursor(self):
+        options = [(f"p{i}", f"Project {i}") for i in range(40)]
+        menu = Menu("Projects", options, default_index=25)
+        rendered = "\n".join(menu.render(70, 16, color=False))
+        self.assertIn("Project 25", rendered)
+        self.assertIn("↑ more above", rendered)
+        self.assertIn("↓ more below", rendered)
+        self.assertNotIn("Project 0", rendered)
+        self.assertNotIn("Project 39", rendered)
+
+    def test_text_view_scrolls_and_clamps(self):
+        view = TextView("Runs", "\n".join(f"line {i}" for i in range(100)))
+        view.handle_key("down")
+        self.assertEqual(view.offset, 1)
+        view.handle_key("pageup")
+        self.assertEqual(view.offset, 0)
+        view.handle_key("pagedown")
+        self.assertEqual(view.offset, 10)
+        view.handle_key("end")
+        rendered = "\n".join(view.render(70, 16, color=False))
+        self.assertIn("line 99", rendered)
+        self.assertIn("←/Esc back", rendered)
+        view.handle_key("left")
+        self.assertTrue(view.done)
+
+    def test_message_any_key_closes_but_q_quits(self):
+        view = TextView("Done", "Saved.", any_key=True)
+        view.handle_key("unknown")
+        self.assertTrue(view.done)
+
+        view = TextView("Done", "Saved.", any_key=True)
+        view.handle_key("quit")
+        self.assertTrue(view.quit)
+
+    def test_extended_keys_parse(self):
+        self.assertEqual(parse_key_bytes(b"\x1b[5~"), "pageup")
+        self.assertEqual(parse_key_bytes(b"\x1b[6~"), "pagedown")
+        self.assertEqual(parse_key_bytes(b"\x1b[H"), "home")
+        self.assertEqual(parse_key_bytes(b"\x1b[F"), "end")
 
 
 class TestZipCreation(unittest.TestCase):

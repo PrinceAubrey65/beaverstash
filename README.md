@@ -69,15 +69,29 @@ Use an [app password](https://myaccount.google.com/apppasswords)
 All choice points (folder picker, database picker, delivery method,
 yes/no confirmations, and bare `python backup.py`) use an arrow-key menu on
 a terminal — ↑/↓ navigate, **Enter select** (folders: → open, ← back) — with
-a numbered/y-n fallback when piped. After a command finishes, its output
-stays on screen until you press Enter to return to the main menu. Help:
-`python backup.py help` lists every command; `python backup.py help <command>`
-shows that command's options and examples (same as
-`python backup.py <command> --help`).
+a numbered/y-n fallback when piped.
+
+`python backup.py` opens a full-screen interactive menu (alternate screen, so
+results open on their own screen instead of piling up below the menu):
+
+- **↑/↓** move, **Enter** opens the selected screen, **←/Esc** goes back,
+  **q** quits. The cursor is remembered when you return to a menu.
+- Simple results (project lists, runs, emails, help, doctor) open in a
+  scrollable text screen (↑/↓, PgUp/PgDn); backups and the setup wizard hand
+  the terminal back so their output and prompts work normally.
+- **Edit project**, **Delete project**, **Back up one project**, **Retry a
+  failed delivery**, and the history filters show a **list of projects** —
+  project names never have to be typed. Edit/delete return to the project
+  list afterwards, so you can keep working or press ← to go back.
 
 Interactive wizard: project name → full path → folder picker → database picker (already-claimed
 databases are marked `[USED by project: …]`) → delivery (local / email /
 Drive / both) → keep-count, split size, optional zip password.
+
+Help is still available from the shell: `python backup.py help` lists every
+command; `python backup.py help <command>` shows that command's options and
+examples (same as `python backup.py <command> --help`). The interactive
+**Help** screen wraps both in a scrollable view.
 
 ## Backup (cron)
 
@@ -164,6 +178,7 @@ beaverstash/db.py       MySQL metadata (projects, folders, runs, emails)
 beaverstash/migrations.py  versioned metadata schema migrations
 beaverstash/wizard.py   interactive add/edit project flows
 beaverstash/picker.py   terminal folder browser (arrow keys + numbered fallback)
+beaverstash/ui.py       full-screen interactive menu shell (alternate screen, screens, back)
 beaverstash/backup.py   dump + zip + rotate + deliver orchestration
 beaverstash/mailer.py   Gmail SMTP + report formatting
 beaverstash/drive.py    Google Drive OAuth2 uploads

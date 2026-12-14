@@ -118,6 +118,10 @@ _KEY_BYTES = {
     b"\x1b[B": "down", b"\x1bOB": "down", b"j": "down",
     b"\x1b[C": "right", b"\x1bOC": "right",
     b"\x1b[D": "left", b"\x1bOD": "left", b"\x1b": "back",
+    b"\x1b[H": "home", b"\x1bOH": "home", b"\x1b[1~": "home",
+    b"\x1b[F": "end", b"\x1bOF": "end", b"\x1b[4~": "end",
+    b"\x1b[5~": "pageup", b"\x1b[6~": "pagedown",
+    b"\x1b[3~": "delete",
     b"\r": "enter", b"\n": "enter", b" ": "enter",
     b"a": "all", b"c": "clear", b"d": "done", b"q": "quit", b"\x03": "quit",
 }
@@ -131,8 +135,9 @@ def parse_key_bytes(data: bytes) -> str | None:
 def read_key(fd: int = 0) -> str:
     """Read one keypress from a raw-mode terminal fd.
 
-    Arrow keys arrive as ESC [ A/B/C/D; a lone ESC (with nothing following
-    within 50 ms) is reported as 'back'. EOF is reported as 'quit'.
+    Arrow keys arrive as ESC [ A/B/C/D; PageUp/PageDown/Home/End arrive as
+    longer CSI sequences.  A lone ESC (with nothing following within 50 ms)
+    is reported as 'back'.  EOF is reported as 'quit'.
     """
     import select
 
@@ -141,14 +146,27 @@ def read_key(fd: int = 0) -> str:
         return "quit"
     if first != b"\x1b":
         return parse_key_bytes(first) or "unknown"
-    ready, _, _ = select.select([fd], [], [], 0.05)
-    if not ready:
-        return "back"
-    second = os.read(fd, 1)
-    if second in (b"[", b"O"):
-        third = os.read(fd, 1)
-        return parse_key_bytes(b"\x1b" + second + third) or "unknown"
-    return "back"
+
+    # ESC can be a lone Escape or the start of a CSI/SS3 sequence.  Read the
+    # whole sequence so PageUp/PageDown etc. are not split into stray bytes.
+    seq = bytearray(first)
+    while len(seq) < 8:
+        ready, _, _ = select.select([fd], [], [], 0.05 if len(seq) == 1 else 0.01)
+        if not ready:
+            break
+        seq += os.read(fd, 1)
+        if len(seq) == 2:
+            if seq[1] not in (ord("["), ord("O")):
+                break  # Alt+key — treat as Escape/back
+        elif seq[1] == ord("["):
+            if 0x40 <= seq[-1] <= 0x7E:
+                break  # CSI final byte reached
+        elif seq[1] == ord("O"):
+            break  # SS3 sequence is two bytes after ESC
+    token = parse_key_bytes(bytes(seq))
+    if token:
+        return token
+    return "back" if len(seq) == 1 else "unknown"
 
 
 class ArrowKeyPicker:
