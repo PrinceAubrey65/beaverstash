@@ -262,7 +262,8 @@ class TestHelpCommands(unittest.TestCase):
     def test_help_command_shows_all_commands(self):
         code, out = self._run_main_capture(["help"])
         self.assertEqual(code, 0)
-        for name in ("init-db", "add-project", "run", "retry-delivery", "doctor", "help"):
+        for name in ("init-db", "migrate", "add-project", "run", "retry-delivery",
+                     "doctor", "help"):
             self.assertIn(name, out)
         self.assertIn("GETTING STARTED", out)
         self.assertIn("python backup.py run --all", out)
@@ -393,6 +394,109 @@ class TestRunOrchestration(unittest.TestCase):
         self.assertIn("Google Drive:", sent["body"])
         self.assertIsNotNone(sent["html"])
         self.assertIn("Google Drive", sent["html"])
+
+    def test_drive_only_sends_success_notification(self):
+        calls = []
+
+        def fake_mailer(settings, to_addrs, subject, body, attachment_paths=None, **kwargs):
+            calls.append({"to": to_addrs, "subject": subject, "body": body,
+                          "html": kwargs.get("html_body"),
+                          "attachments": attachment_paths})
+
+        def fake_drive(zip_path):
+            return {"id": "drive-9", "webViewLink": "https://drive.example/f/9"}
+
+        project = dict(self.project, delivery_mode="drive", email_to="ops@example.com")
+        result = run_project_backup(self.settings, project,
+                                    mailer_fn=fake_mailer, drive_fn=fake_drive)
+        self.assertEqual(result["status"], "success", result.get("error_message"))
+        self.assertEqual(len(calls), 1)
+        self.assertIn("[success]", calls[0]["subject"])
+        self.assertIn("https://drive.example/f/9", calls[0]["body"])
+        self.assertIsNotNone(calls[0]["html"])
+        self.assertIsNone(calls[0]["attachments"])  # notification, not the backup email
+        self.assertTrue(any("notification email sent" in n
+                            for n in result["delivery_notes"]))
+
+    def test_drive_only_failure_sends_failure_notification(self):
+        calls = []
+
+        def fake_mailer(settings, to_addrs, subject, body, attachment_paths=None, **kwargs):
+            calls.append({"subject": subject, "body": body})
+
+        def failing_drive(zip_path):
+            raise RuntimeError("503 backend error")
+
+        project = dict(self.project, delivery_mode="drive", email_to="ops@example.com")
+        result = run_project_backup(self.settings, project,
+                                    mailer_fn=fake_mailer, drive_fn=failing_drive)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("[failed]", calls[0]["subject"])
+        self.assertIn("503 backend error", calls[0]["body"])
+
+    def test_both_mode_has_no_extra_drive_notification(self):
+        calls = []
+
+        def fake_mailer(settings, to_addrs, subject, body, attachment_paths=None, **kwargs):
+            calls.append({"subject": subject,
+                          "attachments": [Path(p).name for p in (attachment_paths or [])]})
+
+        def fake_drive(zip_path):
+            return {"id": "drive-9", "webViewLink": "https://drive.example/f/9"}
+
+        result = run_project_backup(self.settings, self.project,  # delivery_mode 'both'
+                                    mailer_fn=fake_mailer, drive_fn=fake_drive)
+        self.assertEqual(result["status"], "success", result.get("error_message"))
+        self.assertEqual(len(calls), 1)  # only the backup report email
+        self.assertTrue(calls[0]["attachments"][0].endswith(".zip"))
+
+    def test_emails_are_recorded_with_status_and_error(self):
+        import beaverstash.backup as backup_mod
+
+        logged, finished = {}, []
+        orig_log = backup_mod.meta_db.log_email
+        orig_finish = backup_mod.meta_db.finish_email_log
+
+        def fake_log(settings, **fields):
+            logged.update(fields)
+            return 7
+
+        def fake_finish(settings, log_id, status, error_message=None):
+            finished.append((log_id, status, error_message))
+
+        backup_mod.meta_db.log_email = fake_log
+        backup_mod.meta_db.finish_email_log = fake_finish
+        try:
+            def good_mailer(*a, **k):
+                pass
+
+            def fake_drive(zip_path):
+                return {"id": "drive-9", "webViewLink": "https://drive.example/f/9"}
+
+            project = dict(self.project, delivery_mode="drive", email_to="ops@example.com")
+            run_project_backup(self.settings, project,
+                               mailer_fn=good_mailer, drive_fn=fake_drive)
+            self.assertEqual(logged["kind"], "drive_notification")
+            self.assertEqual(logged["project_name"], "Demo")
+            self.assertIn("Google Drive", logged["subject"])
+            self.assertIn("https://drive.example/f/9", logged["body"])
+            self.assertIn("html_body", logged)
+            self.assertEqual(finished[-1], (7, "success", None))
+
+            def bad_mailer(*a, **k):
+                raise RuntimeError("smtp down")
+
+            finished.clear()
+            result = run_project_backup(self.settings, project,
+                                        mailer_fn=bad_mailer, drive_fn=fake_drive)
+            self.assertEqual(finished[-1][1], "failed")
+            self.assertIn("smtp down", finished[-1][2])
+            self.assertTrue(any("notification email failed" in w
+                                for w in result["warnings"]))
+        finally:
+            backup_mod.meta_db.log_email = orig_log
+            backup_mod.meta_db.finish_email_log = orig_finish
 
     def _big_split_project(self):
         # ~2.5 MB of incompressible data with a 1 MB split threshold -> 3 parts
@@ -562,6 +666,38 @@ class TestMailerHelpers(unittest.TestCase):
         self.assertIn("cat demo_2026-01-01_020000.zip.001", doc)
         self.assertIn("&lt;b&gt;now&lt;/b&gt;", doc)
 
+    def test_drive_notification_success_and_failure(self):
+        from beaverstash.mailer import build_drive_notification
+
+        settings = Settings(server_label="srv1")
+        result = {
+            "project_name": "Demo <Shop>", "status": "success",
+            "finished_at": "2026-01-01T02:01:00",
+            "zip_path": "/backups/demo/demo_2026-01-01_020000.zip",
+            "zip_size_bytes": 5 * 1024 * 1024,
+            "drive_file_url": "https://drive.example/f/1",
+            "delivery_notes": ["Uploaded to Google Drive."],
+            "delivery_state": {"drive": {"complete": True, "attempts": 1}},
+        }
+        subject, body, doc = build_drive_notification(result, settings, True)
+        self.assertIn("[success]", subject)
+        self.assertIn("Demo <Shop>", subject)
+        self.assertIn("https://drive.example/f/1", body)
+        self.assertIn("Drive link", body)
+        self.assertIn("&lt;Shop&gt;", doc)          # escaped
+        self.assertNotIn("<Shop>", doc)
+        self.assertIn('href="https://drive.example/f/1"', doc)
+        self.assertIn("Open in Google Drive", doc)
+
+        failed = {**result, "status": "partial",
+                  "error_message": "Drive upload failed: 503 backend error"}
+        subject, body, doc = build_drive_notification(failed, settings, False)
+        self.assertIn("[failed]", subject)
+        self.assertIn("503 backend error", body)
+        self.assertIn("503 backend error", doc)
+        self.assertIn("Upload error", doc)
+        self.assertNotIn("Open in Google Drive", doc)
+
     def test_send_email_threading_headers_and_mime(self):
         import beaverstash.mailer as mailer_mod
 
@@ -608,6 +744,135 @@ class TestMailerHelpers(unittest.TestCase):
         self.assertIn("text/plain", types)
         self.assertIn("text/html", types)
         self.assertIn("application/octet-stream", types)
+
+
+class _FakeMigrationCursor:
+    """Minimal cursor double for the migration runner (no MySQL needed)."""
+
+    def __init__(self, state: set[int], columns=("delivery_state",), miss_table=False):
+        self.state = state
+        self.columns = set(columns)
+        self.miss_table = miss_table
+        self.statements: list[tuple[str, tuple | None]] = []
+        self._rows: list = []
+        self._row = None
+
+    def execute(self, sql, params=None):
+        self.statements.append((sql, params))
+        text = " ".join(sql.split()).lower()
+        if "select version from schema_migrations" in text:
+            if self.miss_table:
+                self.miss_table = False
+                import pymysql
+
+                raise pymysql.err.ProgrammingError(1146, "table missing")
+            self._rows = [{"version": v} for v in sorted(self.state)]
+        elif "select get_lock" in text:
+            self._row = {"ok": 1}
+        elif "select release_lock" in text:
+            self._row = None
+        elif "select column_name from information_schema.columns" in text:
+            self._rows = [{"COLUMN_NAME": c} for c in self.columns]
+        elif "select version, name from schema_migrations" in text:
+            self._rows = [{"version": v, "name": f"m{v}"} for v in sorted(self.state)]
+        elif "insert into schema_migrations" in text:
+            self.state.add(int(params[0]))
+            self._row = None
+        else:  # CREATE TABLE / ALTER / other
+            self._rows = []
+            self._row = None
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def fetchone(self):
+        return self._row
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class _FakeMigrationConn:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def cursor(self):
+        return self._cursor
+
+    def close(self):
+        pass
+
+
+class TestMigrations(unittest.TestCase):
+    def test_versions_are_ordered_and_unique(self):
+        from beaverstash.migrations import MIGRATIONS
+
+        versions = [m.version for m in MIGRATIONS]
+        self.assertEqual(versions, list(range(1, len(versions) + 1)))
+        self.assertTrue(all(m.name.strip() for m in MIGRATIONS))
+
+    def test_baseline_creates_all_tables(self):
+        from beaverstash.migrations import MIGRATIONS
+
+        cur = _FakeMigrationCursor(set())
+        MIGRATIONS[0].apply(cur, Settings(db_name="beaverstash"))
+        sql = " ".join(s.lower() for s, _ in cur.statements)
+        for table in ("projects", "project_folders", "backup_runs", "email_log"):
+            self.assertIn(f"create table if not exists {table}", sql)
+
+    def test_legacy_delivery_state_is_added_only_when_missing(self):
+        from beaverstash.migrations import MIGRATIONS
+
+        migration = next(m for m in MIGRATIONS if m.version == 2)
+        cur = _FakeMigrationCursor(set(), columns=("id", "status"))
+        migration.apply(cur, Settings(db_name="beaverstash"))
+        self.assertTrue(any("add column delivery_state" in s.lower()
+                            for s, _ in cur.statements))
+
+        cur = _FakeMigrationCursor(set(), columns=("id", "delivery_state"))
+        migration.apply(cur, Settings(db_name="beaverstash"))
+        self.assertFalse(any("add column" in s.lower() for s, _ in cur.statements))
+
+    def test_runner_applies_once_then_fast_paths(self):
+        import beaverstash.db as db
+
+        state: set[int] = set()
+        cur = _FakeMigrationCursor(state, miss_table=True)
+        conn = _FakeMigrationConn(cur)
+        original = db.connect
+        db.connect = lambda settings, **kwargs: conn
+        try:
+            applied = db.migrate(Settings(db_password="x", db_name="beaverstash"))
+            self.assertEqual([v for v, _ in applied], [1, 2])
+            self.assertEqual(state, {1, 2})
+            self.assertTrue(any("create table if not exists schema_migrations" in s.lower()
+                                for s, _ in cur.statements))
+
+            locks_before = sum(1 for s, _ in cur.statements if "get_lock" in s.lower())
+            self.assertEqual(db.migrate(Settings(db_password="x", db_name="beaverstash")), [])
+            locks_after = sum(1 for s, _ in cur.statements if "get_lock" in s.lower())
+            self.assertEqual(locks_after, locks_before)  # fast path took no lock
+        finally:
+            db.connect = original
+
+    def test_status_reports_current_and_pending(self):
+        import beaverstash.db as db
+
+        cur = _FakeMigrationCursor({1})
+        conn = _FakeMigrationConn(cur)
+        original = db.connect
+        db.connect = lambda settings, **kwargs: conn
+        try:
+            status = db.migration_status(Settings(db_password="x", db_name="beaverstash"))
+        finally:
+            db.connect = original
+        self.assertTrue(status["initialized"])
+        self.assertEqual(status["current"], 1)
+        self.assertEqual(status["latest"], 2)
+        self.assertEqual([v for v, _ in status["pending"]], [2])
 
 
 class TestDriveHelpers(unittest.TestCase):

@@ -40,6 +40,9 @@ class Settings:
     gmail_address: str = ""
     gmail_app_password: str = ""
     email_from_name: str = "Beaverstash Backups"
+    # Where Drive-only delivery notifications go when a project has no
+    # email_to of its own (fallback: the Gmail address itself).
+    notification_email: str = ""
 
     # Google Drive
     google_credentials_path: Path = REPO_ROOT / "credentials.json"
@@ -118,6 +121,7 @@ def load_settings(env_path: Path | None = None) -> Settings:
         # Gmail app passwords are often pasted with spaces — strip them.
         gmail_app_password=os.getenv("GMAIL_APP_PASSWORD", "").replace(" ", ""),
         email_from_name=os.getenv("EMAIL_FROM_NAME", "Beaverstash Backups"),
+        notification_email=os.getenv("NOTIFICATION_EMAIL", ""),
         google_credentials_path=_path("GOOGLE_CREDENTIALS_PATH", "credentials.json"),
         google_token_path=_path("GOOGLE_TOKEN_PATH", "token.json"),
         google_drive_root_folder=os.getenv("GOOGLE_DRIVE_ROOT_FOLDER", "Beaverstash Backups"),

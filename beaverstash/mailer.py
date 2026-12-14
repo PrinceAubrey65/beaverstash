@@ -243,6 +243,133 @@ def build_backup_html(result: dict[str, Any], settings: Settings) -> str:
 </body></html>"""
 
 
+def build_drive_notification(result: dict[str, Any], settings: Settings,
+                             uploaded: bool) -> tuple[str, str, str]:
+    """(subject, plain text, HTML) for the Drive-only delivery notification.
+
+    Only sent when a project delivers to Google Drive WITHOUT an email
+    channel: in 'both' mode the backup report already carries the Drive link.
+    """
+    esc = html.escape
+    project = str(result.get("project_name") or "?")
+    zip_name = Path(result["zip_path"]).name if result.get("zip_path") else "(none)"
+    size = human_size(result["zip_size_bytes"]) if result.get("zip_size_bytes") else "-"
+    drive_url = str(result.get("drive_file_url") or "")
+    folder = str(result.get("drive_folder_name") or "")
+    attempts = ((result.get("delivery_state") or {}).get("drive") or {}).get("attempts")
+    finished = str(result.get("finished_at") or "?")
+    error = str(result.get("error_message") or "").strip()
+
+    label = "✓ Uploaded to Google Drive" if uploaded else "✗ Google Drive upload failed"
+    subject = (
+        f"[success] Beaverstash: {project} backed up to Google Drive ({size})"
+        if uploaded else
+        f"[failed] Beaverstash: Google Drive upload failed for {project}"
+    )
+
+    # ---- plain text ----
+    lines = [
+        "Beaverstash backup — Google Drive",
+        "=" * 60,
+        f"Status:       {label}",
+        f"Server:       {settings.server_name}",
+        f"Project:      {project}",
+        f"Backup file:  {zip_name} ({size})",
+        f"Finished:     {finished}",
+    ]
+    if folder:
+        lines.append(f"Drive folder: {folder}")
+    if uploaded and drive_url:
+        lines.append(f"Drive link:   {drive_url}")
+    if attempts:
+        lines.append(f"Upload tries: {attempts}")
+    if result.get("delivery_notes"):
+        lines += ["", "Delivery:"] + [f"  - {n}" for n in result["delivery_notes"]]
+    if result.get("warnings"):
+        lines += ["", "Warnings:"] + [f"  - {w}" for w in result["warnings"]]
+    if error:
+        lines += ["", f"Error: {error}"]
+    lines += ["", "— Beaverstash"]
+    body = "\n".join(lines)
+
+    # ---- HTML ----
+    color = "#1a7f37" if uploaded else "#cf222e"
+    intro = (
+        "Your backup was uploaded to Google Drive successfully."
+        if uploaded else
+        "Your backup could NOT be uploaded to Google Drive."
+    )
+    rows = [
+        ("Server", settings.server_name),
+        ("Project", project),
+        ("Backup file", f"{zip_name} ({size})"),
+        ("Finished", finished),
+    ]
+    if folder:
+        rows.append(("Drive folder", folder))
+    if attempts:
+        rows.append(("Upload attempts", str(attempts)))
+    table_rows = "".join(
+        f'<tr><td style="padding:7px 12px 7px 0;color:#57606a;white-space:nowrap;font-size:13px;vertical-align:top">{esc(k)}</td>'
+        f'<td style="padding:7px 0;font-size:13px;color:#24292f">{esc(str(v))}</td></tr>'
+        for k, v in rows
+    )
+
+    cta_html = ""
+    if uploaded and drive_url:
+        cta_html = f"""
+    <p style="margin:18px 0 0">
+      <a href="{esc(drive_url, quote=True)}"
+         style="display:inline-block;background:#1a7f37;color:#fff;text-decoration:none;
+                padding:9px 18px;border-radius:6px;font-size:14px">Open in Google Drive</a>
+    </p>"""
+
+    error_html = ""
+    if error:
+        error_html = f"""
+    <div style="background:#ffebe9;border:1px solid #cf222e;border-radius:8px;padding:10px 16px;margin:16px 0 0">
+      <strong style="font-size:14px">✗ Upload error</strong>
+      <div style="margin-top:4px;font-size:13px;color:#24292f">{esc(error)}</div>
+    </div>"""
+
+    notes_html = ""
+    if result.get("delivery_notes"):
+        items = "".join(f"<li>{esc(str(n))}</li>" for n in result["delivery_notes"])
+        notes_html = f"""
+    <div style="margin:18px 0 0">
+      <strong style="font-size:14px">Delivery</strong>
+      <ul style="margin:6px 0 0;padding-left:20px;color:#24292f;font-size:13px">{items}</ul>
+    </div>"""
+
+    warnings_html = ""
+    if result.get("warnings"):
+        items = "".join(f"<li>{esc(str(w))}</li>" for w in result["warnings"])
+        warnings_html = f"""
+    <div style="background:#fff8c5;border:1px solid #d4a72c;border-radius:8px;padding:10px 16px;margin:16px 0 0">
+      <strong style="font-size:14px">⚠ Warnings</strong>
+      <ul style="margin:6px 0 0;padding-left:20px;font-size:13px">{items}</ul>
+    </div>"""
+
+    html_body = f"""<!DOCTYPE html>
+<html><body style="margin:0;padding:0;background:#f6f8fa;font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<div style="max-width:640px;margin:24px auto;background:#fff;border:1px solid #d0d7de;border-radius:12px;overflow:hidden">
+  <div style="background:{color};color:#fff;padding:20px 24px">
+    <div style="font-size:12px;letter-spacing:1.5px;text-transform:uppercase;opacity:.85">Beaverstash · Google Drive backup</div>
+    <div style="font-size:22px;font-weight:700;margin-top:2px">{esc(project)}</div>
+    <div style="margin-top:8px"><span style="background:rgba(255,255,255,.25);border-radius:20px;padding:3px 12px;font-size:13px;font-weight:600">{esc(label)}</span></div>
+  </div>
+  <div style="padding:20px 24px">
+    <p style="margin:0 0 16px;font-size:14px;color:#24292f">{esc(intro)}</p>
+    <table style="border-collapse:collapse;width:100%">{table_rows}</table>{cta_html}{error_html}{notes_html}{warnings_html}
+    <div style="border-top:1px solid #eaeef2;margin-top:20px;padding-top:12px;color:#8b949e;font-size:12px">
+      Beaverstash · {esc(settings.server_name)} · sent automatically after a scheduled backup
+    </div>
+  </div>
+</div>
+</body></html>"""
+    return subject, body, html_body
+
+
 def send_email(
     settings: Settings,
     to_addrs: list[str],

@@ -7,6 +7,9 @@
     backup.py edit-project <name>
     backup.py delete-project <name>
     backup.py list-backups [project]
+    backup.py list-emails [project] [--limit N]   # emails recorded in the metadata DB
+    backup.py show-email <id>                     # one email with its stored content
+    backup.py migrate [--status|--check] [--backup]  # apply pending schema migrations
     backup.py run [project|--all] [--dry-run] [--interactive-drive-auth]
     backup.py retry-delivery <project> [--run-id N]   # re-send only failed parts / finish Drive upload
     backup.py doctor
@@ -20,9 +23,12 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import os
 import shutil
+import subprocess
 import sys
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 from beaverstash import __version__, db as meta_db
@@ -55,8 +61,71 @@ def run_lock(settings):
 
 def cmd_init_db(args) -> int:
     settings = load_settings()
-    meta_db.init_db(settings)
-    print(f"✅ Metadata database '{settings.db_name}' is ready.")
+    applied = meta_db.init_db(settings)
+    status = meta_db.migration_status(settings)
+    print(f"✅ Metadata database '{settings.db_name}' is ready "
+          f"(schema version {status['current']}).")
+    for version, name in applied:
+        print(f"   applied {version:03d} — {name}")
+    return 0
+
+
+def _snapshot_metadata_db(settings) -> Path:
+    """Dump the metadata DB to backups/_metadata/ before migrating (mode 600)."""
+    out_dir = settings.backups_root / "_metadata"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{settings.db_name}_{datetime.now():%Y-%m-%d_%H%M%S}.sql"
+    env = dict(os.environ)
+    env["MYSQL_PWD"] = settings.db_password  # keeps the password out of argv/ps
+    cmd = [
+        mysqldump_path(), "--single-transaction", "--skip-lock-tables",
+        "--no-tablespaces", "--routines", "--triggers",
+        f"--host={settings.db_host}", f"--port={settings.db_port}",
+        f"--user={settings.db_user}", "--", settings.db_name,
+    ]
+    fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        subprocess.run(cmd, env=env, stdout=fh, check=True)
+    return out_path
+
+
+def cmd_migrate(args) -> int:
+    settings = load_settings()
+
+    if args.status or args.check:
+        status = meta_db.migration_status(settings)
+        if not status["initialized"]:
+            print(f"Metadata database '{settings.db_name}' does not exist. "
+                  "Run: python backup.py init-db")
+            return 1 if args.check else 0
+        print(f"Metadata schema: version {status['current']} "
+              f"(latest {status['latest']})")
+        for version, name in status["applied"]:
+            print(f"  ✓ {version:03d} {name}")
+        if status["pending"]:
+            print("Pending migrations:")
+            for version, name in status["pending"]:
+                print(f"  • {version:03d} {name}")
+        else:
+            print("Schema is up to date.")
+        return 1 if (args.check and status["pending"]) else 0
+
+    status = meta_db.migration_status(settings)
+    if not status["initialized"]:
+        print(f"Metadata database '{settings.db_name}' does not exist. "
+              "Run: python backup.py init-db")
+        return 1
+    if not status["pending"]:
+        print(f"✅ Schema is already up to date (version {status['current']}).")
+        return 0
+    if args.backup:
+        snapshot = _snapshot_metadata_db(settings)
+        print(f"📦 Metadata DB snapshot: {snapshot}")
+    applied = meta_db.migrate(settings)
+    current = meta_db.migration_status(settings)["current"]
+    print(f"✅ Applied {len(applied)} migration(s); schema version {current}.")
+    for version, name in applied:
+        print(f"   {version:03d} — {name}")
     return 0
 
 
@@ -211,6 +280,42 @@ def cmd_retry_delivery(args) -> int:
     return 0 if result["status"] == "success" else 1
 
 
+def cmd_list_emails(args) -> int:
+    settings = load_settings()
+    rows = meta_db.list_email_log(settings, project_name=args.project, limit=args.limit)
+    if not rows:
+        print("No emails recorded yet.")
+        return 0
+    for r in rows:
+        when = r.get("sent_at") or r.get("created_at")
+        print(f"#{r['id']} [{r['status']}] {r['kind']}  {r.get('project_name') or '-'}  {when}")
+        print(f"    to:      {r.get('recipients') or '-'}")
+        print(f"    subject: {r.get('subject')}")
+        if r.get("error_message"):
+            print(f"    error:   {r['error_message']}")
+    return 0
+
+
+def cmd_show_email(args) -> int:
+    settings = load_settings()
+    row = meta_db.get_email_log(settings, args.id)
+    if not row:
+        print(f"No email #{args.id} recorded.")
+        return 1
+    print(f"#{row['id']} [{row['status']}] {row['kind']}")
+    print(f"to:      {row.get('recipients') or '-'}")
+    print(f"subject: {row['subject']}")
+    print(f"created: {row.get('created_at')}   sent: {row.get('sent_at') or '-'}")
+    if row.get("error_message"):
+        print(f"error:   {row['error_message']}")
+    print("-" * 60)
+    print(row.get("body") or "(no text body recorded)")
+    if row.get("html_body"):
+        print("-" * 60)
+        print("(an HTML version is stored in the html_body column as well)")
+    return 0
+
+
 def cmd_doctor(args) -> int:
     settings = load_settings()
     ok = True
@@ -236,6 +341,21 @@ def cmd_doctor(args) -> int:
             line("Metadata DB connection", True, f"{settings.db_host}:{settings.db_port}/{settings.db_name}")
         except Exception as exc:
             line("Metadata DB connection", False, str(exc))
+        try:
+            status = meta_db.migration_status(settings)
+            if not status["initialized"]:
+                line("Metadata schema", False,
+                     "database not initialized — run: backup.py init-db")
+            elif status["pending"]:
+                pending = ", ".join(f"{v:03d}" for v, _ in status["pending"])
+                line("Metadata schema", False,
+                     f"version {status['current']} — pending: {pending} "
+                     "(run: backup.py migrate)")
+            else:
+                line("Metadata schema", True,
+                     f"version {status['current']} (up to date)")
+        except Exception as exc:
+            line("Metadata schema", False, str(exc))
         try:
             dbs = meta_db.list_user_databases(settings)
             line("Dump user can list databases", True, f"{len(dbs)} user database(s) visible")
@@ -289,8 +409,9 @@ def cmd_test_drive(args) -> int:
 
 _SUBPARSERS: dict[str, argparse.ArgumentParser] = {}
 COMMAND_NAMES = [
-    "init-db", "add-project", "list-projects", "edit-project", "delete-project",
-    "list-backups", "run", "retry-delivery", "doctor", "test-email", "test-drive",
+    "init-db", "migrate", "add-project", "list-projects", "edit-project",
+    "delete-project", "list-backups", "list-emails", "show-email", "run",
+    "retry-delivery", "doctor", "test-email", "test-drive",
 ]
 
 
@@ -350,12 +471,31 @@ def build_parser() -> argparse.ArgumentParser:
         return sp
 
     _sub("init-db",
-         "create the metadata database + tables (first-time setup)",
+         "create the metadata database + schema (first-time setup)",
          description=("Create Beaverstash's own tracking database (DB_NAME in .env,\n"
-                      "default 'beaverstash') and its projects / project_folders /\n"
-                      "backup_runs tables. Safe to re-run: existing tables gain any\n"
-                      "new columns automatically."),
+                      "default 'beaverstash') and apply every schema migration\n"
+                      "(projects / project_folders / backup_runs / email_log /\n"
+                      "schema_migrations). Safe to re-run."),
          epilog="example:\n  python backup.py init-db")
+
+    mg = _sub("migrate",
+              "apply pending metadata DB schema migrations",
+              description=("Apply versioned schema migrations to an existing metadata\n"
+                           "database (no CREATE DATABASE privilege needed). Safe to\n"
+                           "re-run; a MySQL advisory lock prevents concurrent\n"
+                           "migrations. Use --status before deploying."),
+              epilog=("examples:\n"
+                      "  python backup.py migrate --status\n"
+                      "  python backup.py migrate\n"
+                      "  python backup.py migrate --backup   # snapshot metadata DB first\n"
+                      "  python backup.py migrate --check    # exit 1 if pending (deploy scripts)"))
+    mg_mode = mg.add_mutually_exclusive_group()
+    mg_mode.add_argument("--status", action="store_true",
+                         help="show applied/pending migrations without changing anything")
+    mg_mode.add_argument("--check", action="store_true",
+                         help="like --status, but exit 1 if migrations are pending")
+    mg.add_argument("--backup", action="store_true",
+                    help="dump the metadata DB to backups/_metadata/ before applying")
 
     _sub("add-project",
          "interactive setup wizard for a new project",
@@ -393,6 +533,29 @@ def build_parser() -> argparse.ArgumentParser:
               epilog="examples:\n  python backup.py list-backups\n  python backup.py list-backups my-project")
     lb.add_argument("project", nargs="?", default=None,
                     help="only show runs for this project (default: all projects)")
+
+    le = _sub("list-emails",
+              "show emails recorded in the metadata DB (with status and errors)",
+              description=("Every email Beaverstash tries to send is recorded in the\n"
+                           "email_log table with its content, status (pending /\n"
+                           "success / failed) and the SMTP error when it failed.\n"
+                           "This lists the recent ones."),
+              epilog=("examples:\n"
+                      "  python backup.py list-emails\n"
+                      "  python backup.py list-emails my-project --limit 50"))
+    le.add_argument("project", nargs="?", default=None,
+                    help="only show emails for this project (default: all projects)")
+    le.add_argument("--limit", type=int, default=20,
+                    help="how many recent emails to show (default: 20)")
+
+    se = _sub("show-email",
+              "show one recorded email including its stored content",
+              description=("Print the subject, recipients, status, any error, and\n"
+                           "the plain-text body of one email from email_log. The\n"
+                           "HTML version is stored in the same row's html_body\n"
+                           "column."),
+              epilog="example:\n  python backup.py show-email 12")
+    se.add_argument("id", type=int, help="email_log id (see list-emails)")
 
     run = _sub("run",
                "back up one project or all enabled projects (cron-friendly)",
@@ -472,11 +635,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     command_fns = {
         "init-db": cmd_init_db,
+        "migrate": cmd_migrate,
         "add-project": cmd_add_project,
         "list-projects": cmd_list_projects,
         "edit-project": cmd_edit_project,
         "delete-project": cmd_delete_project,
         "list-backups": cmd_list_backups,
+        "list-emails": cmd_list_emails,
+        "show-email": cmd_show_email,
         "run": cmd_run,
         "retry-delivery": cmd_retry_delivery,
         "doctor": cmd_doctor,
@@ -503,7 +669,9 @@ def cmd_interactive_menu() -> int:
                 ("run-all", "Back up all projects now"),
                 ("dry-run", "Preview backup sizes (dry run — sends nothing)"),
                 ("history", "Show recent backups"),
+                ("emails", "Show recent emails sent"),
                 ("retry", "Retry a failed delivery…"),
+                ("migrate", "Apply pending DB migrations"),
                 ("edit", "Edit a project…"),
                 ("delete", "Delete a project…"),
                 ("doctor", "Run doctor health check"),
@@ -529,11 +697,15 @@ def cmd_interactive_menu() -> int:
                                         interactive_drive_auth=False))
             elif action == "history":
                 cmd_list_backups(SimpleNamespace(project=None))
+            elif action == "emails":
+                cmd_list_emails(SimpleNamespace(project=None, limit=20))
             elif action == "retry":
                 name = input("Project name to retry delivery for: ").strip()
                 if name:
                     cmd_retry_delivery(SimpleNamespace(project=name, run_id=None,
                                                       interactive_drive_auth=False))
+            elif action == "migrate":
+                cmd_migrate(SimpleNamespace(status=False, check=False, backup=False))
             elif action == "edit":
                 name = input("Project name to edit: ").strip()
                 if name:

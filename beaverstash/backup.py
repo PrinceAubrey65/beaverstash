@@ -21,6 +21,7 @@ from .mailer import (
     GMAIL_SAFE_ATTACHMENT_BYTES,
     build_backup_body,
     build_backup_html,
+    build_drive_notification,
     make_message_id,
     parse_recipients,
     send_email,
@@ -205,11 +206,90 @@ def _sync_part_counts(result: dict, total: int) -> None:
     result["split_parts"] = estate.get("part_names") or result.get("split_parts") or []
 
 
-def _deliver_drive(settings, project, zip_path, result, errors, drive_fn, interactive_drive) -> None:
+def _send_email_logged(settings, result, kind, mailer_fn, to_addrs, subject, body,
+                       html_body=None, **kwargs) -> None:
+    """Send one email and record it in email_log with its outcome.
+
+    Logging is best effort: a metadata-DB problem must never stop the email
+    itself from being sent (it becomes a warning on the run instead).
+    """
+    log_id = None
+    try:
+        log_id = meta_db.log_email(
+            settings,
+            kind=kind,
+            recipients=", ".join(to_addrs or []),
+            subject=subject,
+            body=body,
+            html_body=html_body,
+            project_id=result.get("project_id"),
+            project_name=result.get("project_name"),
+            run_id=result.get("run_id"),
+            message_id=kwargs.get("message_id"),
+        )
+    except Exception as exc:
+        result.setdefault("warnings", []).append(
+            f"Could not record email in metadata DB: {exc}")
+    try:
+        mailer_fn(settings, to_addrs, subject, body, html_body=html_body, **kwargs)
+    except Exception as exc:
+        if log_id is not None:
+            try:
+                meta_db.finish_email_log(settings, log_id, "failed", str(exc))
+            except Exception:
+                pass
+        raise
+    if log_id is not None:
+        try:
+            meta_db.finish_email_log(settings, log_id, "success")
+        except Exception as exc:
+            result.setdefault("warnings", []).append(
+                f"Could not update email log in metadata DB: {exc}")
+
+
+def _notification_recipients(settings, project) -> list[str]:
+    """Who gets Drive-only notifications: project recipients, then
+    NOTIFICATION_EMAIL, then the Gmail account itself."""
+    recipients = parse_recipients(project.get("email_to"))
+    if not recipients:
+        recipients = parse_recipients(settings.notification_email)
+    if not recipients and settings.gmail_address:
+        recipients = [settings.gmail_address]
+    return recipients
+
+
+def _notify_drive(settings, project, result, uploaded: bool, mailer_fn, errors=None) -> None:
+    """Email a Drive upload outcome for Drive-only projects (best effort)."""
+    recipients = _notification_recipients(settings, project)
+    if not recipients:
+        result["delivery_notes"].append(
+            "Google Drive notification skipped: no notification email configured.")
+        return
+    view = {**result, "drive_folder_name": project.get("drive_folder_name")}
+    if not uploaded:
+        # errors are only folded into result['error_message'] after delivery
+        view["error_message"] = view.get("error_message") or "; ".join(errors or [])
+    view["finished_at"] = view.get("finished_at") or datetime.now().isoformat(timespec="seconds")
+    subject, body, html_body = build_drive_notification(view, settings, uploaded)
+    try:
+        _send_email_logged(
+            settings, result, "drive_notification", mailer_fn, recipients,
+            subject, body, html_body=html_body,
+            message_id=make_message_id(settings, project["name"]),
+        )
+        result["delivery_notes"].append(
+            "Google Drive notification email sent to " + ", ".join(recipients) + ".")
+    except Exception as exc:
+        result["warnings"].append(f"Google Drive notification email failed: {exc}")
+
+
+def _deliver_drive(settings, project, zip_path, result, errors, drive_fn, interactive_drive) -> str:
+    """Upload the zip to Drive; returns 'uploaded', 'skipped' (already there)
+    or 'failed'."""
     dstate = _drive_state(result)
     if dstate.get("complete") and result.get("drive_file_id"):
         result["delivery_notes"].append("Google Drive: already uploaded (skipped on retry).")
-        return
+        return "skipped"
     attempts_allowed = max(1, int(getattr(settings, "drive_retries", 2) or 1))
     slug = project.get("slug") or slugify(project["name"])
     last_exc = None
@@ -242,12 +322,13 @@ def _deliver_drive(settings, project, zip_path, result, errors, drive_fn, intera
                 result["delivery_notes"].append("Google Drive: replaced incomplete earlier upload.")
             else:
                 result["delivery_notes"].append("Uploaded to Google Drive.")
-            return
+            return "uploaded"
         except Exception as exc:
             last_exc = exc
     dstate["complete"] = False
     result["status"] = "partial"
     errors.append(f"Drive upload failed: {last_exc}")
+    return "failed"
 
 
 def _deliver_email(settings, project, zip_path, result, errors, mailer_fn) -> None:
@@ -291,8 +372,8 @@ def _deliver_email(settings, project, zip_path, result, errors, mailer_fn) -> No
         body_result = {**result, "status": result["status"]}
         try:
             estate["attempts"] = int(estate.get("attempts") or 0) + 1
-            mailer_fn(
-                settings, recipients, subject,
+            _send_email_logged(
+                settings, result, "backup_report", mailer_fn, recipients, subject,
                 build_backup_body(body_result, settings),
                 attachment_paths=[zip_path],
                 html_body=build_backup_html(body_result, settings),
@@ -349,8 +430,9 @@ def _deliver_email(settings, project, zip_path, result, errors, mailer_fn) -> No
                 html_body = build_backup_html(body_result, settings)
                 try:
                     estate["attempts"] = int(estate.get("attempts") or 0) + 1
-                    mailer_fn(
-                        settings, recipients, subject, body,
+                    _send_email_logged(
+                        settings, result, "backup_report", mailer_fn, recipients,
+                        subject, body,
                         attachment_paths=[part],
                         html_body=html_body,
                         message_id=msg_id,
@@ -379,10 +461,15 @@ def _deliver_email(settings, project, zip_path, result, errors, mailer_fn) -> No
 
 def _deliver(settings, project, zip_path, result, errors, mailer_fn, drive_fn, interactive_drive) -> None:
     mode = project.get("delivery_mode") or "local"
+    drive_outcome = None
     if mode in {"drive", "both"}:
-        _deliver_drive(settings, project, zip_path, result, errors, drive_fn, interactive_drive)
+        drive_outcome = _deliver_drive(settings, project, zip_path, result, errors, drive_fn, interactive_drive)
     if mode in {"email", "both"}:
         _deliver_email(settings, project, zip_path, result, errors, mailer_fn)
+    # Drive-only projects get a delivery notification email: in 'both' mode
+    # the backup report email already carries the Drive link.
+    if mode == "drive" and drive_outcome in {"uploaded", "failed"}:
+        _notify_drive(settings, project, result, drive_outcome == "uploaded", mailer_fn, errors)
 
 
 def retry_delivery(settings, project, run, mailer_fn=None, drive_fn=None,
@@ -406,6 +493,8 @@ def retry_delivery(settings, project, run, mailer_fn=None, drive_fn=None,
     started = run.get("started_at")
     result: dict[str, Any] = {
         "project_name": project["name"],
+        "project_id": project.get("id"),
+        "run_id": run.get("id"),
         "project_path": project["path"],
         "folders": list(project.get("folders") or []),
         "database_name": project.get("database_name"),
@@ -477,6 +566,8 @@ def run_project_backup(
     project_dir = Path(settings.backups_root) / slug
     result: dict[str, Any] = {
         "project_name": project["name"],
+        "project_id": project.get("id"),
+        "run_id": None,
         "project_path": project["path"],
         "folders": list(project.get("folders") or []),
         "database_name": project.get("database_name"),
@@ -517,6 +608,7 @@ def run_project_backup(
     try:
         try:
             run_id = meta_db.start_run(settings, project, triggered_by)
+            result["run_id"] = run_id
         except Exception as exc:  # DB down should not silently skip the backup itself
             result["warnings"].append(f"Could not record run start in metadata DB: {exc}")
 
@@ -574,8 +666,8 @@ def run_project_backup(
         recipients = parse_recipients(project.get("email_to"))
         if recipients:
             try:
-                mailer_fn(
-                    settings, recipients,
+                _send_email_logged(
+                    settings, result, "failure_notification", mailer_fn, recipients,
                     f"[failed] Beaverstash backup: {project['name']}",
                     build_backup_body(result, settings),
                     html_body=build_backup_html(result, settings),

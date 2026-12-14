@@ -13,10 +13,30 @@ git clone <your-repo> beaverstash && cd beaverstash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env && chmod 600 .env   # fill in DB + Gmail values
-.venv/bin/python backup.py init-db      # creates metadata DB + tables
+.venv/bin/python backup.py init-db      # creates metadata DB + schema (all migrations)
 .venv/bin/python backup.py doctor       # verify mysqldump, DB, disk
 .venv/bin/python backup.py test-email you@example.com
 ```
+
+### Upgrading an existing install
+
+Schema changes are versioned migrations recorded in the metadata DB's
+`schema_migrations` table. Deploying a new version is:
+
+```bash
+git pull
+.venv/bin/pip install -r requirements.txt   # only if dependencies changed
+.venv/bin/python backup.py migrate --status # show current + pending migrations
+.venv/bin/python backup.py migrate          # apply pending migrations
+.venv/bin/python backup.py doctor           # confirms schema version is current
+```
+
+`migrate` runs each pending migration once, in order, under a MySQL advisory
+lock (safe if cron overlaps). `--backup` dumps the metadata DB to
+`backups/_metadata/` (mode 600) before applying. `--check` exits 1 when
+migrations are pending, so it can gate a deploy script. If a deploy forgets to
+run `migrate`, the next backup run applies pending migrations automatically —
+but the explicit step is recommended so failures are visible.
 
 ### MySQL users
 
@@ -79,6 +99,18 @@ in each. Drive copies are kept indefinitely. Every run (success/failure/partial)
 is recorded in the `backup_runs` table and reported by email when email
 delivery is configured.
 
+Projects that deliver to Drive only also get a short notification email after
+the upload (success with the Drive link, or failure with the error). It goes to
+the project's `email_to` if set, else `NOTIFICATION_EMAIL`, else the Gmail
+account itself. Every outgoing email is recorded in the `email_log` table with
+its subject, content, status (`pending` / `success` / `failed`) and the SMTP
+error when delivery failed:
+
+```bash
+backup.py list-emails [project] [--limit N]   # status, subject, error per email
+backup.py show-email <id>                      # one email with its stored content
+```
+
 ### If delivery partially fails
 
 Delivery state (which email parts were sent, the thread id, chunk size, and
@@ -104,6 +136,9 @@ backup.py list-projects
 backup.py edit-project <name>
 backup.py delete-project <name>     # zip files on disk are kept
 backup.py list-backups [project]    # recent runs from the metadata DB
+backup.py list-emails [project]     # emails sent (status, subject, error)
+backup.py show-email <id>           # full content of one recorded email
+backup.py migrate [--status|--check] [--backup]  # schema migrations
 backup.py retry-delivery <project>  # re-send only failed parts / finish Drive upload
 backup.py doctor                    # mysqldump / DB / Gmail / Drive / disk / paths
 backup.py test-email <address>
@@ -121,7 +156,8 @@ backup.py test-drive [--interactive]
 ```
 backup.py               CLI entry point
 beaverstash/config.py   .env settings
-beaverstash/db.py       MySQL metadata (projects, folders, runs)
+beaverstash/db.py       MySQL metadata (projects, folders, runs, emails)
+beaverstash/migrations.py  versioned metadata schema migrations
 beaverstash/wizard.py   interactive add/edit project flows
 beaverstash/picker.py   terminal folder browser (arrow keys + numbered fallback)
 beaverstash/backup.py   dump + zip + rotate + deliver orchestration
