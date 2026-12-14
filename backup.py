@@ -668,9 +668,18 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _pause_before_menu() -> None:
+    """Let the user read a command's output before the menu clears the screen."""
+    try:
+        input("\nPress Enter to return to the menu…")
+    except (EOFError, KeyboardInterrupt):
+        print()
+
+
 def cmd_interactive_menu() -> int:
     """Bare `python backup.py` on a terminal: arrow-key menu of the common
-    commands. Sub-flows that cancel (q / Ctrl-C) return to this menu."""
+    commands. Sub-flows that cancel (q / Ctrl-C) return to this menu, and
+    their output stays visible until the user presses Enter."""
     from types import SimpleNamespace
 
     while True:
@@ -738,12 +747,11 @@ def cmd_interactive_menu() -> int:
                         print(f"Unknown command '{name}'. Run `help` to see the list.")
             elif action == "help":
                 cmd_help(SimpleNamespace(topic=None))
-        except SystemExit:
+        except (SystemExit, EOFError, KeyboardInterrupt):
             print("\nCancelled — back to menu.")
-            continue
-        except KeyboardInterrupt:
-            print("\nCancelled — back to menu.")
-            continue
+        except Exception as exc:
+            print(f"✗ Error: {exc}")
+        _pause_before_menu()
 
 
 def main(argv=None) -> int:

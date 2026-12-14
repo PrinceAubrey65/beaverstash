@@ -10,6 +10,7 @@ import unittest
 import zipfile
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -306,6 +307,35 @@ class TestHelpCommands(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("Beaverstash", out)
         self.assertIn("INTERACTIVE MODE", out)
+
+
+class TestInteractiveMenu(unittest.TestCase):
+    def test_command_output_pauses_before_menu_redraw(self):
+        import backup as cli
+
+        with mock.patch.object(cli, "choose", side_effect=["list", "exit"]), \
+                mock.patch.object(cli, "cmd_list_projects") as list_cmd, \
+                mock.patch.object(cli, "_pause_before_menu") as pause, \
+                mock.patch("builtins.print"):
+            self.assertEqual(cli.cmd_interactive_menu(), 0)
+        list_cmd.assert_called_once()
+        pause.assert_called_once()
+
+    def test_cancelled_or_failed_command_returns_to_menu(self):
+        import backup as cli
+
+        cases = [
+            ("add", "cmd_add_project", SystemExit(1)),
+            ("doctor", "cmd_doctor", RuntimeError("database unavailable")),
+        ]
+        for action, command, error in cases:
+            with self.subTest(action=action):
+                with mock.patch.object(cli, "choose", side_effect=[action, "exit"]), \
+                        mock.patch.object(cli, command, side_effect=error), \
+                        mock.patch.object(cli, "_pause_before_menu") as pause, \
+                        mock.patch("builtins.print"):
+                    self.assertEqual(cli.cmd_interactive_menu(), 0)
+                pause.assert_called_once()
 
 
 class TestZipCreation(unittest.TestCase):
