@@ -281,6 +281,22 @@ class TestHelpCommands(unittest.TestCase):
         self.assertIn("Beaverstash", out)
         self.assertIn("retry-delivery", out)
 
+    def test_main_help_teaches_per_command_help(self):
+        code, out = self._run_main_capture(["help"])
+        self.assertEqual(code, 0)
+        self.assertIn("HELP & OPTIONS", out)
+        self.assertIn("python backup.py help <command>", out)
+        self.assertIn("python backup.py help migrate", out)
+
+    def test_every_command_has_a_full_help_page(self):
+        import backup as cli
+
+        for name in cli.COMMAND_NAMES:
+            code, out = self._run_main_capture(["help", name])
+            self.assertEqual(code, 0, f"help {name} failed")
+            self.assertIn("usage:", out)
+            self.assertIn("example", out.lower())
+
     def test_help_unknown_topic_errors(self):
         code, _out = self._run_main_capture(["help", "bogus"])
         self.assertEqual(code, 2)

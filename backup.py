@@ -411,7 +411,7 @@ _SUBPARSERS: dict[str, argparse.ArgumentParser] = {}
 COMMAND_NAMES = [
     "init-db", "migrate", "add-project", "list-projects", "edit-project",
     "delete-project", "list-backups", "list-emails", "show-email", "run",
-    "retry-delivery", "doctor", "test-email", "test-drive",
+    "retry-delivery", "doctor", "test-email", "test-drive", "help",
 ]
 
 
@@ -435,11 +435,15 @@ def build_parser() -> argparse.ArgumentParser:
             "For each project it dumps the MySQL database (read-only), zips the\n"
             "chosen folders (e.g. media/), keeps the last 3 copies locally, and\n"
             "delivers the zip by email (Gmail, split into threaded parts) and/or\n"
-            "Google Drive. Projects and runs are tracked in a MySQL metadata DB."
+            "Google Drive. Projects and runs are tracked in a MySQL metadata DB.\n"
+            "\n"
+            "TIP: every command has its own help page with all options and\n"
+            "examples — run: python backup.py help <command>\n"
+            "(for example: python backup.py help migrate)"
         ),
         epilog=(
             "GETTING STARTED (once per server)\n"
-            "  1. python backup.py init-db          create metadata DB + tables\n"
+            "  1. python backup.py init-db          create metadata DB + schema\n"
             "  2. python backup.py doctor           check mysqldump/DB/Gmail/Drive/disk\n"
             "  3. python backup.py add-project      interactive setup wizard\n"
             "\n"
@@ -451,10 +455,16 @@ def build_parser() -> argparse.ArgumentParser:
             "INTERACTIVE MODE\n"
             "  python backup.py                     arrow-key menu of commands (terminal only)\n"
             "\n"
-            "HELP\n"
-            "  python backup.py help                this screen\n"
-            "  python backup.py help run            detailed help for one command\n"
-            "  python backup.py run --help          same thing, per command\n"
+            "HELP & OPTIONS\n"
+            "  python backup.py help                 list every command (this screen)\n"
+            "  python backup.py help <command>       full options + examples for one command\n"
+            "  python backup.py <command> --help     exactly the same as help <command>\n"
+            "\n"
+            "  Every command has its own help page. For example:\n"
+            "    python backup.py help migrate         shows --status, --check, --backup\n"
+            "    python backup.py help run             shows --all, --dry-run, ...\n"
+            "    python backup.py help list-emails     shows --limit and the project filter\n"
+            "    python backup.py help retry-delivery  shows --run-id\n"
             "\n"
             "CRON (nightly 02:00, all projects)\n"
             "  0 2 * * * cd /path/to/beaverstash && .venv/bin/python backup.py run --all >> logs/cron.log 2>&1"
@@ -624,14 +634,16 @@ def build_parser() -> argparse.ArgumentParser:
                     help="run the browser OAuth flow if not yet authorized")
 
     hp = _sub("help",
-              "show help (optionally for one command)",
-              description=("Show the main help, or detailed help for one command."),
+              "show this help; use `help <command>` for options + examples",
+              description=("Show the main command list, or the full help page for\n"
+                           "one command (all options and examples)."),
               epilog=("examples:\n"
                       "  python backup.py help\n"
+                      "  python backup.py help migrate\n"
                       "  python backup.py help run\n"
-                      "  python backup.py help retry-delivery"))
+                      "  python backup.py help list-emails"))
     hp.add_argument("topic", nargs="?", choices=COMMAND_NAMES,
-                    help="command to show help for (default: main help)")
+                    help="command to explain (omitted: main help screen)")
 
     command_fns = {
         "init-db": cmd_init_db,
@@ -675,6 +687,7 @@ def cmd_interactive_menu() -> int:
                 ("edit", "Edit a project…"),
                 ("delete", "Delete a project…"),
                 ("doctor", "Run doctor health check"),
+                ("help-command", "Detailed help for one command…"),
                 ("help", "Show full help"),
                 ("exit", "Exit"),
             ])
@@ -716,6 +729,13 @@ def cmd_interactive_menu() -> int:
                     cmd_delete_project(SimpleNamespace(name=name))
             elif action == "doctor":
                 cmd_doctor(SimpleNamespace())
+            elif action == "help-command":
+                name = input("Command name (e.g. run, migrate, list-emails): ").strip()
+                if name:
+                    if name in COMMAND_NAMES:
+                        cmd_help(SimpleNamespace(topic=name))
+                    else:
+                        print(f"Unknown command '{name}'. Run `help` to see the list.")
             elif action == "help":
                 cmd_help(SimpleNamespace(topic=None))
         except SystemExit:
